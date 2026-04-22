@@ -63,21 +63,12 @@ def get_packaging_type_keyboard_irregular() -> InlineKeyboardMarkup:
 # --- Шаг 3: Количество ---
 
 def get_quantity_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура быстрого выбора количества."""
+    """Клавиатура быстрого выбора количества + возврат к вводу размеров."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="1 подарок", callback_data="quantity_1")],
-    ])
-
-
-# --- Шаг 4Б: Выбор дизайна коробки ---
-
-def get_box_design_button(design_id: str) -> InlineKeyboardMarkup:
-    """Кнопка выбора конкретного дизайна коробки."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="✅ Выбрать этот дизайн",
-            callback_data=f"design_{design_id}",
-        )],
+        [
+            InlineKeyboardButton(text="1 подарок", callback_data="quantity_1"),
+            InlineKeyboardButton(text="✏️ Изменить размеры", callback_data="quantity_edit_dims"),
+        ],
     ])
 
 
@@ -102,29 +93,16 @@ def get_price_result_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-# --- Шаг 6: Пожелания (спросить хочет ли добавить) ---
-
-def get_wishes_prompt_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура: добавить пожелания или пропустить."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✍️ Добавить пожелания", callback_data="wishes_add")],
-        [InlineKeyboardButton(text="⏭ Пропустить", callback_data="wishes_skip")],
-    ])
-
-
 # --- Шаг 6: Получатель ---
 
 def get_recipient_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура выбора получателя подарка."""
+    """Клавиатура выбора получателя — соответствует boolean-атрибутам МС."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="👩 Девушка/Женщина", callback_data="recipient_female"),
-            InlineKeyboardButton(text="👨 Мужчина", callback_data="recipient_male"),
+            InlineKeyboardButton(text="👩 Девушке", callback_data="recipient_female"),
+            InlineKeyboardButton(text="👨 Мужчине", callback_data="recipient_male"),
         ],
-        [
-            InlineKeyboardButton(text="👧 Девочка", callback_data="recipient_girl"),
-            InlineKeyboardButton(text="👦 Мальчик", callback_data="recipient_boy"),
-        ],
+        [InlineKeyboardButton(text="👶 Ребёнку", callback_data="recipient_child")],
         [InlineKeyboardButton(text="⏭ Пропустить", callback_data="recipient_skip")],
     ])
 
@@ -153,15 +131,6 @@ def get_occasion_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-# --- Шаг 6: Дополнительные пожелания ---
-
-def get_extra_notes_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура для шага дополнительных пожеланий."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏭ Нет пожеланий", callback_data="notes_skip")],
-    ])
-
-
 # --- Шаг 6.5: Выбор ленты и бумаги ---
 
 def get_design_choice_prompt_keyboard() -> InlineKeyboardMarkup:
@@ -169,36 +138,6 @@ def get_design_choice_prompt_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎀 Выбрать дизайн", callback_data="design_choose")],
         [InlineKeyboardButton(text="✨ Доверяю мастеру", callback_data="design_trust_master")],
-    ])
-
-
-def get_ribbon_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура выбора ленты."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🍫 Шоколадная", callback_data="ribbon_shokoladnii"),
-            InlineKeyboardButton(text="⬜ Белая", callback_data="ribbon_belii"),
-        ],
-        [
-            InlineKeyboardButton(text="⬛ Чёрная", callback_data="ribbon_chernii"),
-            InlineKeyboardButton(text="🔴 Красная", callback_data="ribbon_krasnii"),
-        ],
-    ])
-
-
-def get_paper_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура выбора бумаги."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="Gentle Blue", callback_data="paper_gentle_blue_ribbons"),
-            InlineKeyboardButton(text="Confetti", callback_data="paper_confetti"),
-            InlineKeyboardButton(text="Pinki Stars", callback_data="paper_pinki_stars"),
-        ],
-        [
-            InlineKeyboardButton(text="Glamping", callback_data="paper_glamping"),
-            InlineKeyboardButton(text="Blossom Blue", callback_data="paper_blossom_blue"),
-            InlineKeyboardButton(text="Outdoor Soul", callback_data="paper_outdoor_soul_escape"),
-        ],
     ])
 
 

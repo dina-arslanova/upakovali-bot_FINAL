@@ -16,7 +16,6 @@ class OrderStates(StatesGroup):
     showing_price = State()             # Шаг 5: показ цены
     choosing_recipient = State()        # Шаг 6: получатель
     choosing_occasion = State()         # Шаг 6: повод
-    entering_extra_notes = State()      # Шаг 6: пожелания
     choosing_paper = State()            # Шаг 6.5: выбор бумаги
     choosing_ribbon = State()           # Шаг 6.5: выбор ленты
     confirming_order = State()          # Шаг 7: подтверждение

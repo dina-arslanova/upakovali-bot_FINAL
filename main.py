@@ -11,7 +11,6 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from bot.config import settings
 from bot.handlers import fallback, order_flow, start
 from bot.middlewares.db import DatabaseMiddleware
-from bot.utils.pricing import load_box_designs_from_file
 
 # Настройка логирования
 logging.basicConfig(
@@ -28,9 +27,6 @@ logger = logging.getLogger(__name__)
 async def main() -> None:
     """Запуск бота."""
     logger.info("Запуск бота «Упаковали Онлайн»...")
-
-    # Загружаем дизайны коробок из файла
-    load_box_designs_from_file()
 
     # Инициализация бота
     bot = Bot(

@@ -1,307 +1,997 @@
-"""Клиент API Мой склад для проверки остатков товаров."""
+"""Клиент API Мой склад — все товары, услуги, остатки и картинки берём отсюда.
+
+Ключевые особенности аккаунта upakovali.online:
+- фильтрация товаров по папке работает только через /entity/assortment?filter=productFolder=<href>
+  (для /entity/product поле productFolder возвращает 412);
+- query-string НЕЛЬЗЯ URL-кодировать — МС не переваривает %3D в filter-значении;
+- уникальный ключ товара = (code, article); у многих товаров article = null,
+  поэтому code — единственный общий идентификатор пользовательского уровня.
+  id (UUID) используем только для внутренних API-вызовов;
+- «Плющиха» в MС называется `UPAKOVALI.ONLINE`, маппим в коде;
+- размеры коробок и услуг берём из названия (в БД МС отдельного поля нет).
+"""
+
+from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+from typing import Any
 
 import httpx
 
 from bot.config import settings
+from bot.utils.formatting import clean_product_name
 
 logger = logging.getLogger(__name__)
 
-# Таймаут запросов к API (секунды)
-API_TIMEOUT = 10
-# Значение при ошибке API (остаток неизвестен)
+# --- Общие константы ---
+
+BASE_URL = "https://api.moysklad.ru/api/remap/1.2"
+API_TIMEOUT = 20
 STOCK_UNKNOWN = -1
-# Время жизни кеша остатков (секунды)
-CACHE_TTL = 300  # 5 минут
-# Максимум параллельных запросов к API (лимит Мой склад)
+PRICE_UNKNOWN = 0.0
+CACHE_TTL = 300  # 5 минут — списки товаров/папок
+SERVICES_CACHE_TTL = 60  # 1 минута — услуги упаковки меняют цену чаще
 MAX_CONCURRENT_REQUESTS = 3
 
-# ID типов цен в Мой склад
-PRICE_TYPE_RETAIL = "cbcf493b-55bc-11d9-848a-00112f43529a"    # от 1 шт
-PRICE_TYPE_FROM_30 = "4ddd989b-a4cf-4ea2-b4b6-ea24305c2188"   # от 30 шт
-PRICE_TYPE_FROM_100 = "527cff8c-9784-4c2f-bff6-8c4f8a32ac8a"  # от 100 шт
+# «Цена продажи» — externalCode priceType. Другие (Озон, WB, опт) игнорируем.
+PRICE_TYPE_SALE_EXT = "cbcf493b-55bc-11d9-848a-00112f43529a"
+
+# --- ID папок (получены скриптом scripts/explore_moysklad.py) ---
+
+FOLDER_BOXES = "7b74128b-e95b-11ec-0a80-0e3100324a6e"        # Подарочные коробки
+FOLDER_PAPER_U = "b2af4aa2-b482-11ed-0a80-0db30037a561"      # Бумага U (24 товара)
+# Ленты на продажу (путь: Основные товары/Ленты на продажу) — содержит
+# подпапки «Атлас», «Репс» с конкретными цветами. Товары забираем вместе с
+# подпапками через get_products_in_folder_tree.
+FOLDER_RIBBONS_SALE = "fe34441d-4c33-11f0-0a80-0259000c9bfb"
+FOLDER_WRAP_DIZ = "c6bec9f1-7ff3-11ed-0a80-02790001baea"     # Диз Упаковка (услуги)
+# NB: `c5a34281-7ff3-11ed-0a80-02790001ba47` — это папка «Упаковка» (Услуги/Упаковка),
+# её не используем: цены там другие. «Диз Упаковка» (Услуги/Диз Упаковка) — актуальная.
+
+# kind для clean_product_name (влияет только на отображение)
+FOLDER_KIND = {
+    FOLDER_BOXES: "box",
+    FOLDER_PAPER_U: "paper",
+    FOLDER_RIBBONS_SALE: "ribbon",
+    FOLDER_WRAP_DIZ: "wrap",
+}
+
+# --- Имена складов в МС и как их показывать пользователю ---
+
+WAREHOUSE_DISPLAY = {
+    "UPAKOVALI - Taganka": "Таганка",
+    "UPAKOVALI.ONLINE": "Плющиха",
+}
+
+# --- Имена атрибутов в МС для фильтрации ---
+
+GENDER_ATTR_NAMES = {
+    "male": "Мужчине",
+    "female": "Девушке",
+    "child": "Ребенку",
+}
+
+# occasion key (значение FSM) → имя атрибута в МС
+OCCASION_ATTR_NAMES = {
+    "Свадьба": "Свадьба",
+    "Новый год": "Новый год",
+    "Корпоратив": "Корпоратив",
+    "День рождения": "День рождения",
+    "Рождение ребёнка": "Рождение ребёнка",
+    # Для остальных (Валентинов день, Выпускной, Другое, свободный текст) — "Другое"
+}
+OCCASION_FALLBACK_ATTR = "Другое"
+
+# --- Регулярки для парсинга размеров/типа упаковки из имени ---
+
+# Размеры: поддерживаем дробные с запятой/точкой («33*24,5*3», «45*35*16,5»).
+_RE_LWH = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*[xх×*]\s*(\d+(?:[.,]\d+)?)\s*[xх×*]\s*(\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+_RE_CUBE = re.compile(r"(?:куб\w*|cube)\s*[-]?\s*(\d+)", re.IGNORECASE)
+_RE_FLAT = re.compile(r"плоск\w*\s*[-]?\s*(\d+)", re.IGNORECASE)
+
+
+def _to_num(s: str) -> int:
+    """«24,5» → 24, «16» → 16. Для габаритов округляем вниз (унифицируем до int)."""
+    return int(float(s.replace(",", ".")))
+
+
+def parse_dims_from_name(name: str) -> dict | None:
+    """
+    Извлекает размеры из названия товара/услуги МС.
+    Возвращает:
+      {"kind": "lwh"|"cube"|"flat", "length": int, "width": int, "height": int}
+    Для flat высота не известна заранее — возвращаем 0.
+    """
+    if not name:
+        return None
+    m = _RE_LWH.search(name)
+    if m:
+        return {
+            "kind": "lwh",
+            "length": _to_num(m.group(1)),
+            "width": _to_num(m.group(2)),
+            "height": _to_num(m.group(3)),
+        }
+    m = _RE_CUBE.search(name)
+    if m:
+        s = int(m.group(1))
+        return {"kind": "cube", "length": s, "width": s, "height": s}
+    m = _RE_FLAT.search(name)
+    if m:
+        s = int(m.group(1))
+        return {"kind": "flat", "length": s, "width": s, "height": 0}
+    return None
+
+
+def build_unique_key(code: str | None, article: str | None) -> str:
+    """Уникальный ключ товара в человекочитаемом виде: 'code|article' либо 'code'."""
+    if article:
+        return f"{(code or '').strip()}|{article.strip()}"
+    return (code or "").strip()
+
+
+def _has_full_dimensions(item: dict) -> bool:
+    """True, если у товара заполнены все три стороны (все > 0)."""
+    dims = item.get("dimensions") or {}
+    if dims.get("kind") not in ("lwh", "cube"):
+        return False
+    try:
+        l = float(dims.get("length") or 0)
+        w = float(dims.get("width") or 0)
+        h = float(dims.get("height") or 0)
+    except (TypeError, ValueError):
+        return False
+    return l > 0 and w > 0 and h > 0
+
+
+# ---------------------------------------------------------------
+#                       КЛИЕНТ
+# ---------------------------------------------------------------
 
 
 class MoyskladClient:
-    """Асинхронный клиент для работы с API Мой склад."""
-
-    BASE_URL = "https://api.moysklad.ru/api/remap/1.2"
-
     def __init__(self) -> None:
         self._token = settings.MOYSKLAD_TOKEN
         self._headers = {
             "Authorization": f"Bearer {self._token}",
-            "Content-Type": "application/json",
             "Accept-Encoding": "gzip",
         }
-        # Кеш остатков: article → (stock, timestamp)
-        self._stock_cache: dict[str, tuple[int, float]] = {}
-        # Кеш href товаров: article → href (не протухает — артикул→href не меняется)
-        self._href_cache: dict[str, str] = {}
-        # Кеш цен: article → {retail, from_30, from_100} (не протухает)
-        self._price_cache: dict[str, dict[str, int]] = {}
-        # Семафор для ограничения параллельных запросов
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+        # Семафор для скачивания картинок. 10 было слишком много — МС/cloud
+        # на burst могут отвечать 429 или рвать соединения, часть картинок
+        # терялась. 3 параллельных — безопаснее, скорость почти та же.
+        self._image_semaphore = asyncio.Semaphore(3)
 
-    def _get_cached_stock(self, article: str) -> int | None:
-        """Возвращает остаток из кеша, если он не протух. Иначе None."""
-        if article in self._stock_cache:
-            stock, ts = self._stock_cache[article]
-            if time.time() - ts < CACHE_TTL:
-                logger.info("[МойСклад] Кеш: артикул %s → %d шт", article, stock)
-                return stock
-            # Протух — удаляем
-            del self._stock_cache[article]
-        return None
+        # Кеши с TTL
+        self._cache_products: dict[str, tuple[list[dict], float]] = {}   # folder_id → ([prod], ts)
+        self._cache_wrap_services: tuple[list[dict], float] | None = None
+        # Кеш картинок: product_id → (url|None, ts)
+        self._cache_image: dict[str, tuple[str | None, float]] = {}
+        # Кеш байт картинок: product_id → (bytes|None, ts).
+        # Telegram не переваривает прямые URL МС (нестандартный порт :8080),
+        # поэтому качаем сами и отправляем как BufferedInputFile.
+        self._cache_image_bytes: dict[str, tuple[bytes | None, float]] = {}
 
-    def _set_cached_stock(self, article: str, stock: int) -> None:
-        """Сохраняет остаток в кеш."""
-        self._stock_cache[article] = (stock, time.time())
+    # -------------------- HTTP --------------------
 
-    async def _find_product_href(self, article: str) -> str | None:
+    async def _http_get(self, url: str) -> dict:
         """
-        Находит href товара по артикулу через /entity/assortment.
-        Кеширует href и цены навсегда (артикул→href не меняется).
+        GET без URL-кодирования query string (критично для filter=productFolder=<href>).
+        URL формируем вручную.
         """
-        if article in self._href_cache:
-            return self._href_cache[article]
+        async with self._semaphore:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=API_TIMEOUT, headers=self._headers
+                ) as client:
+                    r = await client.get(url)
+                    r.raise_for_status()
+                    return r.json()
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    "[МойСклад] HTTP %s на %s: %s",
+                    e.response.status_code, url, e.response.text[:300],
+                )
+                return {"_error": str(e.response.status_code)}
+            except Exception as e:  # noqa: BLE001
+                logger.error("[МойСклад] %s на %s", e, url)
+                return {"_error": str(e)}
 
-        url = f"{self.BASE_URL}/entity/assortment"
-        params = {"filter": f"article={article}"}
-
-        try:
-            async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
-                response = await client.get(url, headers=self._headers, params=params)
-                response.raise_for_status()
-                data = response.json()
-
-            rows = data.get("rows", [])
-            if not rows:
-                logger.warning("[МойСклад] Товар с артикулом %s не найден в assortment", article)
+    async def _http_get_follow(self, url: str) -> httpx.Response | None:
+        """
+        GET с авторизацией и follow_redirects=False — для endpoint-ов,
+        которые возвращают 302 на pre-signed cloud URL (download image).
+        """
+        async with self._semaphore:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=API_TIMEOUT, headers=self._headers
+                ) as client:
+                    return await client.get(url, follow_redirects=False)
+            except Exception as e:  # noqa: BLE001
+                logger.error("[МойСклад] download err %s on %s", e, url)
                 return None
 
-            product = rows[0]
-            href = product.get("meta", {}).get("href")
-            logger.info("[МойСклад] Найден товар %s: %s", article, href)
-            self._href_cache[article] = href
+    async def _paginate_assortment(self, folder_id: str) -> list[dict]:
+        """
+        Тянет ВСЁ содержимое папки через
+          /entity/assortment?filter=productFolder=<href>&limit=100&offset=N
+        Возвращает сырые rows (product/variant/service).
+        """
+        folder_href = f"{BASE_URL}/entity/productfolder/{folder_id}"
+        collected: list[dict] = []
+        offset = 0
+        page = 100
+        while True:
+            url = (
+                f"{BASE_URL}/entity/assortment"
+                f"?filter=productFolder={folder_href}"
+                f"&limit={page}&offset={offset}"
+            )
+            resp = await self._http_get(url)
+            if resp.get("_error"):
+                logger.error("[МойСклад] пагинация папки %s прервана: %s",
+                             folder_id, resp.get("_error"))
+                break
+            rows = resp.get("rows") or []
+            collected.extend(rows)
+            offset += len(rows)
+            if len(rows) < page:
+                break
+        logger.info("[МойСклад] Папка %s: получено %d записей", folder_id, len(collected))
+        return collected
 
-            # Извлекаем и кешируем цены из salePrices
-            self._extract_prices(article, product)
+    # -------------------- Нормализация одного товара/услуги --------------------
 
-            return href
+    @staticmethod
+    def _extract_sale_price(item: dict) -> float:
+        """
+        «Цена продажи» → рубли. МС стабильно отдаёт цены в копейках
+        (salePrices[i].value=68000 → 680 ₽), делим на 100.
+        """
+        sale_prices = item.get("salePrices") or []
+        for sp in sale_prices:
+            pt = sp.get("priceType") or {}
+            if pt.get("externalCode") == PRICE_TYPE_SALE_EXT:
+                return float(sp.get("value", 0)) / 100
+        # fallback: первая цена
+        if sale_prices:
+            return float(sale_prices[0].get("value", 0)) / 100
+        return PRICE_UNKNOWN
 
-        except (httpx.HTTPStatusError, httpx.RequestError, Exception) as e:
-            logger.error("[МойСклад] Ошибка поиска товара по артикулу %s: %s", article, e)
+    async def dump_wrap_services_for_operator(self) -> str:
+        """
+        Для /refresh_catalog: сырой расклад цен всех услуг упаковки
+        с датами обновления в МС. Чтобы оператор сразу видел, какая
+        цена реально приходит от API, без догадок.
+        """
+        self._cache_wrap_services = None
+        self._cache_products.pop(FOLDER_WRAP_DIZ, None)
+        services = await self.get_wrap_services()
+
+        lines = ["📊 <b>Услуги упаковки (данные из МС):</b>"]
+        services.sort(key=lambda s: (s["wrap_type"], s["size"]))
+        for s in services:
+            updated = s.get("path_name")  # reserved; API updated лучше взять прямо
+            lines.append(
+                f"• {s['name']}: <b>{int(s['price'])} ₽</b>  [код {s['code']}]"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_attributes(item: dict) -> list[dict]:
+        """Возвращает нормализованный список атрибутов: [{name, type, value}]."""
+        out = []
+        for a in item.get("attributes") or []:
+            out.append({
+                "name": a.get("name"),
+                "type": a.get("type"),
+                "value": a.get("value"),
+            })
+        return out
+
+    @staticmethod
+    def _attr_has_true(item: dict, attr_name: str) -> bool:
+        for a in item.get("attributes") or []:
+            if a.get("name") == attr_name and a.get("type") == "boolean" and a.get("value") is True:
+                return True
+        return False
+
+    def _normalize_item(self, raw: dict, kind: str | None = None) -> dict:
+        """
+        Приводит product/variant/service из assortment к единой dict-структуре:
+          id, type, article, code, uid, name, display_name, price,
+          has_image, image_href (meta для fetch), variants_count,
+          attributes (список), dimensions (dict|None), path_name
+        kind: "box" / "paper" / "ribbon" / "wrap" — используется для формирования
+        display_name через clean_product_name. name остаётся оригинальным.
+        """
+        meta = raw.get("meta") or {}
+        item_type = meta.get("type") or "product"  # product|variant|service
+        images_meta = (raw.get("images") or {}).get("meta") or {}
+        images_href = images_meta.get("href")
+        images_count = images_meta.get("size", 0) or 0
+
+        name = raw.get("name") or ""
+        dims = parse_dims_from_name(name)
+
+        # Фолбэк для коробок без LxWxH в имени: атрибуты "Длина/Ширина/Высота"
+        if dims is None and item_type in ("product", "variant"):
+            attrs = raw.get("attributes") or []
+            a_map = {a.get("name"): a.get("value") for a in attrs}
+            if a_map.get("Длина") and a_map.get("Ширина") and a_map.get("Высота"):
+                try:
+                    l = int(float(a_map["Длина"]))
+                    w = int(float(a_map["Ширина"]))
+                    h = int(float(a_map["Высота"]))
+                    if l > 0 and w > 0 and h > 0:
+                        dims = {"kind": "lwh", "length": l, "width": w, "height": h}
+                except (TypeError, ValueError):
+                    pass
+
+        article = raw.get("article")
+        code = raw.get("code")
+
+        display_name = clean_product_name(name, kind) if kind else name
+
+        # Для variant: href родительского product — нужен для fallback картинки,
+        # т.к. у variant-а своя часто пустая, а у product-родителя — есть.
+        parent_product_href = None
+        if item_type == "variant":
+            parent_meta = (raw.get("product") or {}).get("meta") or {}
+            parent_product_href = parent_meta.get("href")
+
+        return {
+            "id": raw.get("id"),
+            "type": item_type,
+            "article": article,
+            "code": code,
+            "uid": build_unique_key(code, article),
+            "name": name,
+            "display_name": display_name or name,
+            "kind": kind,
+            "path_name": raw.get("pathName") or "",
+            "parent_product_href": parent_product_href,
+            "price": self._extract_sale_price(raw),
+            "images_href": images_href,
+            "has_image": images_count > 0,
+            "variants_count": raw.get("variantsCount", 0) or 0,
+            "attributes": self._extract_attributes(raw),
+            "dimensions": dims,
+            # Маппинг gender/occasion → bool
+            "attr_male": self._attr_has_true(raw, "Мужчине"),
+            "attr_female": self._attr_has_true(raw, "Девушке"),
+            "attr_child": self._attr_has_true(raw, "Ребенку"),
+        }
+
+    # -------------------- Папки: получение и кеш --------------------
+
+    async def get_products_in_folder(self, folder_id: str) -> list[dict]:
+        """
+        Нормализованный список всех записей (product|variant|service) в папке.
+        Кеш 5 минут.
+        """
+        cached = self._cache_products.get(folder_id)
+        if cached and time.time() - cached[1] < CACHE_TTL:
+            return cached[0]
+        raw_rows = await self._paginate_assortment(folder_id)
+        kind = FOLDER_KIND.get(folder_id)
+        items = [self._normalize_item(r, kind=kind) for r in raw_rows]
+        self._cache_products[folder_id] = (items, time.time())
+        return items
+
+    async def list_subfolders(self, parent_folder_id: str) -> list[str]:
+        """
+        Возвращает UUID всех непосредственных подпапок.
+
+        На /entity/productfolder фильтр по productFolder не работает (412),
+        поэтому тянем все папки одним запросом и отфильтровываем локально
+        по meta.href родителя.
+        """
+        resp = await self._http_get(f"{BASE_URL}/entity/productfolder?limit=1000")
+        all_folders = resp.get("rows") or []
+        parent_href = f"{BASE_URL}/entity/productfolder/{parent_folder_id}"
+        return [
+            f["id"] for f in all_folders
+            if (f.get("productFolder") or {}).get("meta", {}).get("href") == parent_href
+        ]
+
+    async def get_products_in_folder_tree(
+        self, root_folder_id: str, *, inherit_kind: bool = True,
+    ) -> list[dict]:
+        """
+        Получает товары из папки и всех её непосредственных подпапок.
+
+        Идём на один уровень вглубь (для лент этого достаточно: Атлас/Репс —
+        листовые подпапки). Если позже появятся более глубокие — легко
+        расширить до BFS.
+
+        inherit_kind: kind подпапок возьмём от root_folder_id. Для папок без
+        явного kind в FOLDER_KIND подпапки без kind (display_name = name).
+        """
+        items = await self.get_products_in_folder(root_folder_id)
+        sub_ids = await self.list_subfolders(root_folder_id)
+        if not sub_ids:
+            return items
+
+        parent_kind = FOLDER_KIND.get(root_folder_id)
+
+        async def _sub(fid: str) -> list[dict]:
+            if inherit_kind and parent_kind and fid not in FOLDER_KIND:
+                FOLDER_KIND[fid] = parent_kind
+            return await self.get_products_in_folder(fid)
+
+        sub_items_lists = await asyncio.gather(*(_sub(f) for f in sub_ids))
+        for sub_items in sub_items_lists:
+            items.extend(sub_items)
+        logger.info(
+            "[МойСклад] Tree %s: корень + %d подпапок → всего %d товаров",
+            root_folder_id, len(sub_ids), len(items),
+        )
+        return items
+
+    async def get_wrap_services(self) -> list[dict]:
+        """
+        Услуги упаковки из папки «Диз Упаковка».
+        Дополнительно помечаем wrap_type (flat|cube) и size.
+
+        Цена берётся из salePrices «Цена продажи» (см. _extract_sale_price).
+        Кеш — 60 сек, чтобы правки прайса в МС подхватывались быстро.
+        """
+        if (
+            self._cache_wrap_services
+            and time.time() - self._cache_wrap_services[1] < SERVICES_CACHE_TTL
+        ):
+            return self._cache_wrap_services[0]
+
+        # Не используем кеш get_products_in_folder — услуги нужны свежие.
+        self._cache_products.pop(FOLDER_WRAP_DIZ, None)
+        items = await self.get_products_in_folder(FOLDER_WRAP_DIZ)
+
+        wrap = []
+        for it in items:
+            if it["type"] != "service":
+                continue
+            dims = it["dimensions"]
+            if not dims or dims["kind"] not in ("flat", "cube"):
+                continue
+            wrap.append({
+                **it,
+                "wrap_type": dims["kind"],
+                "size": dims["length"],
+            })
+            logger.info(
+                "[wrap-service] %s | type=%s size=%d | price=%.2f ₽ | code=%s",
+                it["name"], dims["kind"], dims["length"], it["price"], it["code"],
+            )
+        self._cache_wrap_services = (wrap, time.time())
+        logger.info("[МойСклад] Услуг упаковки в кеше: %d (TTL=%ds)", len(wrap), SERVICES_CACHE_TTL)
+        return wrap
+
+    def clear_cache(self) -> None:
+        """Принудительный сброс всех кешей (товары, услуги, картинки)."""
+        self._cache_products.clear()
+        self._cache_wrap_services = None
+        self._cache_image.clear()
+        self._cache_image_bytes.clear()
+        logger.info("[МойСклад] Все кеши сброшены")
+
+    # -------------------- Картинки --------------------
+
+    async def get_product_image_url(self, product: dict) -> str | None:
+        """
+        Публичный URL картинки для Telegram.
+
+        Стратегия:
+        1) Берём metadata картинки через /entity/product/{id}/images.
+        2) downloadHref → GET с Bearer-токеном, follow_redirects=False →
+           302 на pre-signed cloud URL (работает без авторизации ~1 день,
+           отдаёт полноразмерный JPG/PNG). Это предпочтительный вариант —
+           Telegram отлично его жуёт.
+        3) Fallback: tiny.href (png 1-2 КБ, маленькое превью).
+
+        Логируем каждый шаг, чтобы в случае «не приходят картинки» видно было,
+        где именно оборвалось.
+        """
+        pid = product.get("id")
+        name_short = (product.get("name") or "")[:40]
+        if not pid or not product.get("has_image") or not product.get("images_href"):
+            logger.debug(
+                "[image] skip %s (%s): has_image=%s images_href=%s",
+                pid, name_short, product.get("has_image"), product.get("images_href"),
+            )
             return None
 
-    def _extract_prices(self, article: str, product: dict) -> None:
-        """Извлекает цены из salePrices продукта и кеширует их."""
-        prices = {"retail": 0, "from_30": 0, "from_100": 0}
-        for sp in product.get("salePrices", []):
-            pt = sp.get("priceType", {})
-            ext_code = pt.get("externalCode", "")
-            # value в копейках → делим на 100
-            value = int(sp.get("value", 0)) // 100
-            if ext_code == PRICE_TYPE_RETAIL:
-                prices["retail"] = value
-            elif ext_code == PRICE_TYPE_FROM_30:
-                prices["from_30"] = value
-            elif ext_code == PRICE_TYPE_FROM_100:
-                prices["from_100"] = value
+        cached = self._cache_image.get(pid)
+        if cached and time.time() - cached[1] < CACHE_TTL:
+            return cached[0]
 
-        self._price_cache[article] = prices
-        logger.info("[МойСклад] Цены %s: розн=%d, от30=%d, от100=%d",
-                    article, prices["retail"], prices["from_30"], prices["from_100"])
+        meta_resp = await self._http_get(product["images_href"])
+        rows = meta_resp.get("rows") or []
+        if not rows:
+            logger.warning("[image] %s (%s): /images вернул 0 rows", pid, name_short)
+            self._cache_image[pid] = (None, time.time())
+            return None
 
-    async def check_stock(self, article: str) -> int:
+        first = rows[0]
+        download_href = (first.get("meta") or {}).get("downloadHref")
+        tiny_href = (first.get("tiny") or {}).get("href")
+
+        url: str | None = None
+        if download_href:
+            r = await self._http_get_follow(download_href)
+            if r is not None and r.status_code in (301, 302, 303, 307, 308):
+                url = r.headers.get("location")
+                logger.info(
+                    "[image] %s (%s): cloud URL via downloadHref status=%s ctype=%s",
+                    pid, name_short, r.status_code,
+                    r.headers.get("content-type"),
+                )
+            else:
+                logger.warning(
+                    "[image] %s (%s): downloadHref не дал редирект (status=%s), fallback на tiny",
+                    pid, name_short,
+                    None if r is None else r.status_code,
+                )
+
+        if not url:
+            url = tiny_href
+            if url:
+                logger.info("[image] %s (%s): использую tiny.href", pid, name_short)
+            else:
+                logger.warning("[image] %s (%s): нет ни downloadHref, ни tiny", pid, name_short)
+
+        self._cache_image[pid] = (url, time.time())
+        return url
+
+    async def attach_image_urls(self, products: list[dict]) -> None:
+        """Параллельно подгружает URL картинок, мутирует products (ключ 'image_url')."""
+        async def _one(p: dict) -> None:
+            p["image_url"] = await self.get_product_image_url(p)
+
+        await asyncio.gather(*(_one(p) for p in products))
+
+    async def fetch_image_bytes(self, product: dict) -> bytes | None:
         """
-        Проверяет количество товара на складе по артикулу.
+        Скачивает байты картинки товара для Telegram.
 
-        Использует кеш (5 минут) и семафор (макс. 3 параллельных запроса).
-        Двухшаговый запрос:
-        1. GET /entity/assortment?filter=article={артикул} → href товара
-        2. GET /report/stock/all?filter=product={href} → остаток
+        Telegram не умеет сам скачать cloud-URL МС (нестандартный порт :8080
+        → "WEBPAGE_MEDIA_EMPTY"), поэтому качаем у себя и отправляем как
+        BufferedInputFile.
 
-        Возвращает суммарное количество по всем складам.
-        При ошибке → возвращает -1 (STOCK_UNKNOWN).
+        Стратегия:
+        1) downloadHref с Bearer-токеном + follow_redirects — получим
+           полноразмерный JPG/PNG.
+        2) miniature.href (aka downloadHref?miniature=true) с Bearer —
+           более компактная версия, если основной не пришёл.
+        3) tiny.href (публичный превью-png, ~2КБ) — последний fallback.
+
+        На каждом шаге детально логируется результат через [img-fetch],
+        чтобы можно было быстро диагностировать потерю картинок в галерее.
         """
-        # Проверяем кеш
-        cached = self._get_cached_stock(article)
-        if cached is not None:
-            return cached
+        pid = product.get("id")
+        name = (product.get("name") or "")[:60]
 
-        # Ограничиваем параллелизм через семафор
-        async with self._semaphore:
-            return await self._fetch_stock(article)
+        if not pid:
+            logger.warning("[img-fetch] skip: no id")
+            return None
+        if not product.get("images_href"):
+            logger.info("[img-fetch] SKIP %s — нет images_href", name)
+            return None
 
-    async def _fetch_stock(self, article: str) -> int:
-        """Выполняет запросы к API для получения остатка (внутренний метод)."""
-        logger.info("[МойСклад] Проверка остатков для артикула %s", article)
+        # Не доверяем has_image из assortment — у variant там часто 0,
+        # хотя картинки есть. Всегда смотрим /images напрямую.
 
-        # Шаг 1: находим href товара по артикулу
-        product_href = await self._find_product_href(article)
-        if product_href is None:
-            return STOCK_UNKNOWN
+        cached = self._cache_image_bytes.get(pid)
+        if cached and time.time() - cached[1] < CACHE_TTL:
+            cached_bytes = cached[0]
+            logger.info(
+                "[img-fetch] CACHED %s | bytes=%s",
+                name, len(cached_bytes) if cached_bytes else None,
+            )
+            return cached_bytes
 
-        # Шаг 2: запрашиваем остатки по href товара
-        url = f"{self.BASE_URL}/report/stock/all"
-        params = {"filter": f"product={product_href}"}
+        meta_resp = await self._http_get(product["images_href"])
+        rows = meta_resp.get("rows") or []
 
-        try:
-            async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
-                response = await client.get(url, headers=self._headers, params=params)
-                response.raise_for_status()
-                data = response.json()
+        # Fallback для variant: если у самого variant картинок нет —
+        # берём у его product-родителя.
+        if not rows and product.get("parent_product_href"):
+            parent_images_href = product["parent_product_href"] + "/images"
+            parent_resp = await self._http_get(parent_images_href)
+            parent_rows = parent_resp.get("rows") or []
+            if parent_rows:
+                logger.info(
+                    "[img-fetch] FALLBACK-PARENT %s | у variant нет картинок, беру у parent product",
+                    name,
+                )
+                rows = parent_rows
 
-            rows = data.get("rows", [])
-            if not rows:
-                logger.info("[МойСклад] Товар %s: остатков нет", article)
-                self._set_cached_stock(article, 0)
-                return 0
+        if not rows:
+            logger.warning("[img-fetch] NO ROWS %s | /images пусто", name)
+            self._cache_image_bytes[pid] = (None, time.time())
+            return None
 
-            total_stock = sum(row.get("stock", 0) for row in rows)
-            total_stock = int(total_stock)
-            logger.info("[МойСклад] Остаток товара %s: %d шт", article, total_stock)
-            self._set_cached_stock(article, total_stock)
-            return total_stock
+        first = rows[0]
+        download_href = (first.get("meta") or {}).get("downloadHref")
+        miniature_href = (first.get("miniature") or {}).get("href")
+        tiny_href = (first.get("tiny") or {}).get("href")
 
-        except httpx.HTTPStatusError as e:
+        content: bytes | None = None
+
+        async def _try(url: str, with_auth: bool, label: str) -> bytes | None:
+            if not url:
+                return None
+            headers = self._headers if with_auth else {}
+            async with self._image_semaphore:
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=30, headers=headers, follow_redirects=True
+                    ) as client:
+                        r = await client.get(url)
+                        ct = r.headers.get("content-type", "")
+                        size = len(r.content)
+                        if r.status_code == 200 and ct.startswith("image/") and size > 0:
+                            logger.info(
+                                "[img-fetch] OK %s via %s | status=%s ctype=%s bytes=%d",
+                                name, label, r.status_code, ct, size,
+                            )
+                            return r.content
+                        logger.warning(
+                            "[img-fetch] FAIL %s via %s | status=%s ctype=%s bytes=%d body=%s",
+                            name, label, r.status_code, ct, size, r.text[:150],
+                        )
+                        return None
+                except Exception as e:  # noqa: BLE001
+                    logger.error("[img-fetch] EXC %s via %s | %s", name, label, e)
+                    return None
+
+        # 1) Полноразмерный JPG/PNG через downloadHref (auth).
+        content = await _try(download_href, with_auth=True, label="downloadHref")
+        # 2) Миниатюра — тоже через API МС, тоже нужна авторизация.
+        if content is None:
+            content = await _try(miniature_href, with_auth=True, label="miniature")
+        # 3) Tiny — публичный превью (без авторизации).
+        if content is None:
+            content = await _try(tiny_href, with_auth=False, label="tiny")
+
+        if content is None:
             logger.error(
-                "[МойСклад] Ошибка HTTP: статус=%s, тело=%s",
-                e.response.status_code, e.response.text[:500],
+                "[img-fetch] ALL-FAIL %s | dl=%s mini=%s tiny=%s",
+                name, bool(download_href), bool(miniature_href), bool(tiny_href),
             )
-            return STOCK_UNKNOWN
 
-        except (httpx.RequestError, Exception) as e:
-            logger.error("[МойСклад] Ошибка подключения: %s", e)
-            return STOCK_UNKNOWN
+        self._cache_image_bytes[pid] = (content, time.time())
+        return content
 
-    async def check_stock_multiple(self, articles: list[str]) -> dict[str, int]:
+    async def attach_image_bytes(self, products: list[dict]) -> None:
         """
-        Параллельно проверяет остатки для списка артикулов.
-        Возвращает dict: article → stock (или STOCK_UNKNOWN при ошибке).
+        Подгружает байты картинок в ключ 'image_bytes'. Для Telegram это
+        единственный рабочий способ — прямые URL МС он не жуёт.
         """
-        tasks = [self.check_stock(article) for article in articles]
-        results = await asyncio.gather(*tasks)
-        return dict(zip(articles, results))
+        async def _one(p: dict) -> None:
+            p["image_bytes"] = await self.fetch_image_bytes(p)
 
-    async def check_stock_by_warehouse(self, article: str) -> dict:
+        await asyncio.gather(*(_one(p) for p in products))
+
+    # -------------------- Остатки --------------------
+
+    async def get_stock_by_warehouse(self, product_id: str) -> dict:
         """
-        Проверяет остатки товара с разбивкой по складам.
+        Возвращает {"Таганка": int, "Плющиха": int, "total": int, "raw": {...}}.
+        Значения — сумма остатков конкретного варианта/товара на каждом складе.
+        При ошибке возвращает total=STOCK_UNKNOWN и warehouses={}.
+        """
+        url = (
+            f"{BASE_URL}/report/stock/bystore"
+            f"?filter=product={BASE_URL}/entity/product/{product_id}"
+        )
+        resp = await self._http_get(url)
+        if resp.get("_error"):
+            return {"Таганка": 0, "Плющиха": 0, "total": STOCK_UNKNOWN, "raw": {}}
 
-        Возвращает dict:
-        {
-            "total": int,
-            "warehouses": {"Название склада": int, ...}
+        rows = resp.get("rows") or []
+        t_stock = 0
+        p_stock = 0
+        total = 0
+        raw_map: dict[str, float] = {}
+        for row in rows:
+            for s in row.get("stockByStore") or []:
+                wh_name = s.get("name") or ""
+                stock = int(s.get("stock") or 0)
+                raw_map[wh_name] = raw_map.get(wh_name, 0) + stock
+                display = WAREHOUSE_DISPLAY.get(wh_name)
+                if display == "Таганка":
+                    t_stock += stock
+                elif display == "Плющиха":
+                    p_stock += stock
+                total += stock
+        return {
+            "Таганка": t_stock,
+            "Плющиха": p_stock,
+            "total": total,
+            "raw": raw_map,
         }
-        При ошибке total = STOCK_UNKNOWN, warehouses пуст.
+
+    async def get_stock_for_variant(self, variant_id: str) -> dict:
         """
-        async with self._semaphore:
-            return await self._fetch_stock_by_warehouse(article)
-
-    async def _fetch_stock_by_warehouse(self, article: str) -> dict:
+        Вариант (модификация) запрашивается отдельным фильтром по variant href.
         """
-        Получает остатки с разбивкой по складам через /report/stock/bystore.
+        url = (
+            f"{BASE_URL}/report/stock/bystore"
+            f"?filter=variant={BASE_URL}/entity/variant/{variant_id}"
+        )
+        resp = await self._http_get(url)
+        if resp.get("_error"):
+            return {"Таганка": 0, "Плющиха": 0, "total": STOCK_UNKNOWN, "raw": {}}
 
-        Ответ API содержит rows[].stockByStore[] — массив складов с остатками.
-        Каждый элемент stockByStore имеет: name (имя склада), stock (остаток).
+        rows = resp.get("rows") or []
+        t_stock = 0
+        p_stock = 0
+        total = 0
+        raw_map: dict[str, float] = {}
+        for row in rows:
+            for s in row.get("stockByStore") or []:
+                wh_name = s.get("name") or ""
+                stock = int(s.get("stock") or 0)
+                raw_map[wh_name] = raw_map.get(wh_name, 0) + stock
+                display = WAREHOUSE_DISPLAY.get(wh_name)
+                if display == "Таганка":
+                    t_stock += stock
+                elif display == "Плющиха":
+                    p_stock += stock
+                total += stock
+        return {
+            "Таганка": t_stock,
+            "Плющиха": p_stock,
+            "total": total,
+            "raw": raw_map,
+        }
+
+    async def get_stock_for_item(self, item: dict) -> dict:
+        """Универсальный геттер: product или variant — выбирает нужный endpoint."""
+        if item.get("type") == "variant":
+            return await self.get_stock_for_variant(item["id"])
+        return await self.get_stock_by_warehouse(item["id"])
+
+    async def get_stocks_for_folder(self, folder_id: str) -> dict[str, dict]:
         """
-        logger.info("[МойСклад] Проверка остатков по складам для %s", article)
-
-        product_href = await self._find_product_href(article)
-        if product_href is None:
-            return {"total": STOCK_UNKNOWN, "warehouses": {}}
-
-        url = f"{self.BASE_URL}/report/stock/bystore"
-        params = {"filter": f"product={product_href}"}
-
-        try:
-            async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
-                response = await client.get(url, headers=self._headers, params=params)
-                response.raise_for_status()
-                data = response.json()
-
-            rows = data.get("rows", [])
-            if not rows:
-                return {"total": 0, "warehouses": {}}
-
-            # Логируем структуру первого ответа для отладки
-            logger.info(
-                "[МойСклад] bystore raw response для %s: rows=%d, first_row_keys=%s",
-                article, len(rows), list(rows[0].keys()) if rows else [],
+        Одним запросом подтягивает остатки по складам для всех товаров/вариантов
+        папки через /report/stock/bystore?filter=productFolder=<href>&limit=1000.
+        Возвращает {item_id: {"Таганка": int, "Плющиха": int, "total": int, "raw": {...}}}.
+        item_id извлекается из meta.href каждой строки.
+        """
+        folder_href = f"{BASE_URL}/entity/productfolder/{folder_id}"
+        collected: dict[str, dict] = {}
+        offset = 0
+        page = 1000
+        while True:
+            url = (
+                f"{BASE_URL}/report/stock/bystore"
+                f"?filter=productFolder={folder_href}"
+                f"&limit={page}&offset={offset}"
             )
-
-            warehouses = {}
-            total = 0
+            resp = await self._http_get(url)
+            if resp.get("_error"):
+                logger.error("[МойСклад] Остатки папки %s: %s", folder_id, resp["_error"])
+                break
+            rows = resp.get("rows") or []
             for row in rows:
-                stock_by_store = row.get("stockByStore", [])
-                for store_entry in stock_by_store:
-                    stock = int(store_entry.get("stock", 0))
-                    wh_name = store_entry.get("name", "Неизвестный склад")
-                    if stock > 0:
-                        warehouses[wh_name] = warehouses.get(wh_name, 0) + stock
-                        total += stock
+                href = (row.get("meta") or {}).get("href", "")
+                # href вида .../entity/product/<id> или .../entity/variant/<id>?expand=...
+                item_id = href.split("/")[-1].split("?")[0]
+                t_stock = 0
+                p_stock = 0
+                total = 0
+                raw_map: dict[str, int] = {}
+                for s in row.get("stockByStore") or []:
+                    wh_name = s.get("name") or ""
+                    stock = int(s.get("stock") or 0)
+                    raw_map[wh_name] = raw_map.get(wh_name, 0) + stock
+                    display = WAREHOUSE_DISPLAY.get(wh_name)
+                    if display == "Таганка":
+                        t_stock += stock
+                    elif display == "Плющиха":
+                        p_stock += stock
+                    total += stock
+                collected[item_id] = {
+                    "Таганка": t_stock,
+                    "Плющиха": p_stock,
+                    "total": total,
+                    "raw": raw_map,
+                }
+            offset += len(rows)
+            if len(rows) < page:
+                break
+        logger.info(
+            "[МойСклад] Остатки папки %s: %d товаров (одним запросом)",
+            folder_id, len(collected),
+        )
+        return collected
 
+    async def attach_stocks(self, items: list[dict], folder_id: str | None = None) -> None:
+        """
+        Подгружает остатки. Если указан folder_id — делает 1 пакетный запрос на
+        всю папку и распределяет по items (эффективно, когда items много).
+        Иначе — N параллельных запросов по одному на item.
+        """
+        if folder_id:
+            bulk = await self.get_stocks_for_folder(folder_id)
+            for it in items:
+                it["stock"] = bulk.get(it["id"]) or {
+                    "Таганка": 0, "Плющиха": 0, "total": 0, "raw": {},
+                }
+            return
+
+        async def _one(it: dict) -> None:
+            it["stock"] = await self.get_stock_for_item(it)
+
+        await asyncio.gather(*(_one(it) for it in items))
+
+    # -------------------- Подбор услуги упаковки --------------------
+
+    async def find_wrap_service(
+        self, wrap_type: str, required_size: int
+    ) -> dict | None:
+        """
+        Возвращает услугу ближайшего размера >= required_size для типа flat/cube.
+        None — если подходящего размера в МС нет.
+        """
+        services = await self.get_wrap_services()
+        candidates = [s for s in services if s["wrap_type"] == wrap_type]
+        candidates.sort(key=lambda s: s["size"])
+        for s in candidates:
+            if s["size"] >= required_size:
+                return s
+        return None
+
+    # -------------------- Подбор коробок --------------------
+
+    async def find_suitable_boxes(
+        self,
+        gift_l: float,
+        gift_w: float,
+        gift_h: float,
+        quantity: int,
+        gender: str | None = None,
+        occasion: str | None = None,
+        include_no_dims: bool = False,
+    ) -> list[dict]:
+        """
+        Возвращает коробки, подходящие для подарка.
+
+        Логика:
+        1. Берём все продукты и варианты из папки Подарочные коробки.
+        2. Если у продукта variants_count > 0 — подменяем его вариантами (через
+           /entity/variant?filter=productid=<id>), т.к. каждый вариант имеет свои
+           остатки/картинку и нужен для подбора.
+        3. Физический фильтр по габаритам (box_fits): с учётом поворота.
+        4. include_no_dims — если True, добавляем в конец коробки без размеров
+           (их показываем как «нестандартные»).
+        5. Остатки проверяем отдельно (attach_stocks).
+        6. Фильтр по gender/occasion — по булевым атрибутам (если заданы).
+
+        Возвращает список normalized-items, отсортированных по длине+ширина
+        (меньшие подходящие — первыми).
+        """
+        from bot.utils.pricing import box_fits
+
+        raw_items = await self.get_products_in_folder(FOLDER_BOXES)
+
+        # Шаг А: разворачиваем продукты с variantsCount > 0 в их варианты.
+        # В assortment варианты уже есть (отдельные строки type=variant).
+        # Но некоторые продукты-родители тоже приходят — их надо исключить, если
+        # по ним заведены варианты, иначе будут дубли «главный + варианты».
+        parents_with_variants: set[str] = {
+            it["id"] for it in raw_items
+            if it["type"] == "product" and it["variants_count"] > 0
+        }
+        items = [
+            it for it in raw_items
+            if not (it["type"] == "product" and it["id"] in parents_with_variants)
+        ]
+
+        # Шаг А.1: выбрасываем коробки без полных размеров (длина/ширина/высота).
+        # Без размеров нельзя проверить физическое вхождение подарка, а в каталоге
+        # такие товары обычно и без картинки — для галереи бесполезны.
+        total_before_size_filter = len(items)
+        items = [
+            it for it in items
+            if _has_full_dimensions(it)
+        ]
+        dropped = total_before_size_filter - len(items)
+        if dropped:
             logger.info(
-                "[МойСклад] Остатки %s по складам: %s (всего %d)",
-                article, warehouses, total,
+                "[boxes] Отфильтровано без размеров: %d из %d (осталось %d)",
+                dropped, total_before_size_filter, len(items),
             )
-            return {"total": total, "warehouses": warehouses}
 
-        except Exception as e:
-            logger.error("[МойСклад] Ошибка получения остатков по складам для %s: %s", article, e)
-            return {"total": STOCK_UNKNOWN, "warehouses": {}}
+        # Шаг Б: фильтр по атрибутам gender/occasion.
+        if gender:
+            target = GENDER_ATTR_NAMES.get(gender)
+            if target == "Ребенку":
+                items = [it for it in items if it["attr_child"]]
+            elif target == "Девушке":
+                items = [it for it in items if it["attr_female"]]
+            elif target == "Мужчине":
+                items = [it for it in items if it["attr_male"]]
 
-    async def check_stock_by_warehouse_multiple(
-        self, articles: list[str]
-    ) -> dict[str, dict]:
+        if occasion:
+            target_attr = OCCASION_ATTR_NAMES.get(occasion, OCCASION_FALLBACK_ATTR)
+            items = [it for it in items if self._any_boolean_true(it, target_attr)]
+
+        # Шаг В: по габаритам.
+        with_dims = [
+            it for it in items
+            if it["dimensions"] and it["dimensions"]["kind"] in ("lwh", "cube")
+        ]
+        fits = [
+            it for it in with_dims
+            if box_fits(
+                (gift_l, gift_w, gift_h),
+                (
+                    it["dimensions"]["length"],
+                    it["dimensions"]["width"],
+                    it["dimensions"]["height"],
+                ),
+            )
+        ]
+        fits.sort(key=lambda it: (
+            it["dimensions"]["length"] * it["dimensions"]["width"] * it["dimensions"]["height"]
+        ))
+
+        if include_no_dims:
+            no_dims = [it for it in items if not it["dimensions"]]
+            for it in no_dims:
+                it["is_nonstandard"] = True
+            fits.extend(no_dims)
+
+        return fits
+
+    @staticmethod
+    def _any_boolean_true(item: dict, attr_name: str) -> bool:
+        for a in item.get("attributes") or []:
+            if a.get("name") == attr_name and a.get("type") == "boolean" and a.get("value") is True:
+                return True
+        return False
+
+    # -------------------- Совместимость со старыми вызовами --------------------
+
+    async def debug_raw_responses(self, article: str | None = None) -> dict[str, dict]:
         """
-        Параллельно проверяет остатки по складам для списка артикулов.
-        Возвращает dict: article → {"total": int, "warehouses": {...}}
+        /debug_stock в чате оператора: сырые ответы ключевых эндпоинтов.
         """
-        tasks = [self.check_stock_by_warehouse(article) for article in articles]
-        results = await asyncio.gather(*tasks)
-        return dict(zip(articles, results))
+        result: dict[str, dict] = {}
 
-    async def get_prices(self, article: str) -> dict[str, int]:
-        """
-        Возвращает все три цены для товара: {retail, from_30, from_100}.
-        Если в кеше нет — делает запрос к API (через _find_product_href).
-        """
-        if article in self._price_cache:
-            return self._price_cache[article]
+        async def _get(url: str) -> dict:
+            return await self._http_get(url)
 
-        # Запрос к API подтянет и цены
-        async with self._semaphore:
-            await self._find_product_href(article)
+        product_resp = await _get(f"{BASE_URL}/entity/product?limit=1")
+        rows = product_resp.get("rows") or []
+        result["product"] = rows[0] if rows else product_resp
 
-        return self._price_cache.get(article, {"retail": 0, "from_30": 0, "from_100": 0})
+        url_all = f"{BASE_URL}/report/stock/all?limit=1"
+        if article:
+            url_all += f"&filter=article={article}"
+        stock_all = await _get(url_all)
+        rows = stock_all.get("rows") or []
+        result["stock_all"] = rows[0] if rows else stock_all
 
-    async def get_price_for_quantity(self, article: str, quantity: int) -> int:
-        """
-        Возвращает цену за штуку для товара с учётом количества.
-        quantity < 30 → retail, 30-99 → from_30, ≥100 → from_100.
-        """
-        prices = await self.get_prices(article)
-        if quantity >= 100:
-            return prices["from_100"]
-        elif quantity >= 30:
-            return prices["from_30"]
-        return prices["retail"]
+        url_by = f"{BASE_URL}/report/stock/bystore?limit=1"
+        if article:
+            url_by += f"&filter=article={article}"
+        stock_bystore = await _get(url_by)
+        rows = stock_bystore.get("rows") or []
+        result["stock_bystore"] = rows[0] if rows else stock_bystore
 
-    async def get_prices_multiple(self, articles: list[str]) -> dict[str, dict[str, int]]:
-        """Параллельно получает цены для списка артикулов."""
-        tasks = [self.get_prices(article) for article in articles]
-        results = await asyncio.gather(*tasks)
-        return dict(zip(articles, results))
-
-    async def get_product_url(self, product_code: str) -> str | None:
-        """Возвращает ссылку на товар (заглушка)."""
-        return f"https://online.moysklad.ru/app/#good/edit?code={product_code}"
+        return result
 
 
-# Глобальный экземпляр клиента
+# Глобальный клиент
 moysklad_client = MoyskladClient()

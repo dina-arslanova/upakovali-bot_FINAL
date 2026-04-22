@@ -1,6 +1,8 @@
-"""Клиент OpenAI GPT-4o для свободного диалога и классификации подарков."""
+"""Клиент OpenAI GPT-4o для свободного диалога и анализа подарков."""
 
+import json
 import logging
+import re
 from collections import defaultdict
 
 from openai import AsyncOpenAI
@@ -9,21 +11,40 @@ from bot.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Кеш классификации формы подарка (lower(name) → "regular"/"irregular")
-_shape_cache: dict[str, str] = {}
+# Кеш разбора подарка: lower(raw_text) → {shape, dimensions, gift_name}
+_analysis_cache: dict[str, dict] = {}
 
-SHAPE_CLASSIFICATION_PROMPT = """Ты помогаешь определить форму подарка для упаковки.
-Клиент описывает подарок который хочет упаковать. Твоя задача — только определить форму.
-Правильная форма (regular) — это предметы близкие к кубу или параллелепипеду:
-книги, блокноты, скетчбуки, альбомы, рубашки в коробке, телефоны, планшеты,
-коробки с конфетами, игрушки в коробках, конструкторы, бытовая техника
-в прямоугольных коробках (блендер, чайник).
-Неправильная форма (irregular) — предметы с нестандартной геометрией:
-бутылки, шампанское, вазы, мягкие игрушки, букет цветов (стебли торчат в разные стороны),
-велосипеды, музыкальные инструменты, спортивный инвентарь, одежда без коробки.
-Если подарок составной (например, "шампанское + конфеты") — смотри на самый
-нестандартный элемент.
-Ответь ТОЛЬКО одним словом: regular или irregular"""
+GIFT_ANALYSIS_PROMPT = """Ты помогаешь определить параметры подарка для упаковки.
+Извлеки из сообщения пользователя:
+
+- shape: форма подарка — "regular" (куб/параллелепипед: книги, телефоны, коробки,
+  блендеры, чайники, конструкторы) или "irregular" (нестандартная: бутылки, букеты,
+  мягкие игрушки, одежда без коробки, музыкальные инструменты)
+- dimensions: три размера в см если они упомянуты, иначе null
+- gift_name: нормализованное название подарка в именительном падеже единственного числа
+
+ВАЖНО для shape:
+- Всегда приводи существительное к именительному падежу перед классификацией
+- "картину", "картине", "картиной" → "картина" → regular
+- "бутылку", "бутылке", "бутылкой" → "бутылка" → irregular
+- "шампанского", "шампанскому" → "шампанское" → irregular
+- Плоские предметы (картины, скетчбуки, альбомы, рубашки в коробке) → regular
+- Предметы в прямоугольных коробках (техника, игрушки, бытовая техника) → regular
+
+Примеры нормализации падежей:
+- картину/картине/картиной/картины → картина → regular
+- бутылку/бутылке/бутылкой/бутылки → бутылка → irregular
+- шампанского/шампанскому/шампанским → шампанское → irregular
+- телефону/телефоне/телефоном → телефон → regular
+- книгу/книге/книгой → книга → regular
+- вазу/вазе/вазой → ваза → irregular
+- мягкую игрушку/мягкой игрушке → мягкая игрушка → irregular
+
+Если подарок составной ("шампанское + конфеты") — смотри на самый нестандартный элемент.
+
+Отвечай ТОЛЬКО валидным JSON без markdown и пояснений:
+{"shape": "regular"|"irregular", "dimensions": [L, W, H]|null, "gift_name": "название"}
+"""
 
 # Максимальное количество сообщений в истории диалога
 MAX_HISTORY_LENGTH = 10
@@ -121,39 +142,105 @@ class GPTClient:
         self._history.pop(user_id, None)
 
 
-async def classify_gift_shape(gift_name: str) -> str:
+def _parse_analysis_response(raw: str) -> dict | None:
     """
-    Классифицирует форму подарка через GPT-4o.
-    Возвращает 'regular' или 'irregular'.
-    Результат кешируется по lower(gift_name).
+    Парсит ответ GPT в формате JSON. Возвращает dict с ключами shape, dimensions,
+    gift_name или None, если ответ невалидный.
     """
-    cache_key = gift_name.lower().strip()
-    if cache_key in _shape_cache:
-        logger.info("Форма подарка из кеша: %s → %s", gift_name, _shape_cache[cache_key])
-        return _shape_cache[cache_key]
+    if not raw:
+        return None
+    text = raw.strip()
+    # Снимаем markdown-обёртку ```json ... ``` если GPT всё-таки её добавил
+    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+
+    shape = data.get("shape")
+    if shape not in ("regular", "irregular"):
+        return None
+
+    gift_name = data.get("gift_name")
+    if not isinstance(gift_name, str) or not gift_name.strip():
+        return None
+
+    dims_raw = data.get("dimensions")
+    dimensions: tuple[float, float, float] | None = None
+    if dims_raw is not None:
+        if (
+            isinstance(dims_raw, (list, tuple))
+            and len(dims_raw) == 3
+            and all(isinstance(v, (int, float)) and v > 0 for v in dims_raw)
+        ):
+            dimensions = (float(dims_raw[0]), float(dims_raw[1]), float(dims_raw[2]))
+        else:
+            # Невалидные размеры — игнорируем, но всё равно принимаем shape+gift_name
+            dimensions = None
+
+    return {
+        "shape": shape,
+        "dimensions": dimensions,
+        "gift_name": gift_name.strip(),
+    }
+
+
+async def analyze_gift(text: str) -> dict:
+    """
+    Анализирует описание подарка через GPT-4o.
+
+    Возвращает dict:
+      {"shape": "regular"|"irregular",
+       "dimensions": (L, W, H) | None,
+       "gift_name": str}
+
+    При ошибке API или невалидном JSON — fallback на {"shape": "irregular",
+    "dimensions": None, "gift_name": <исходный текст>}.
+    Результат кешируется по lower(text).
+    """
+    cache_key = text.lower().strip()
+    if cache_key in _analysis_cache:
+        logger.info("Разбор подарка из кеша: %s → %s", text, _analysis_cache[cache_key])
+        return _analysis_cache[cache_key]
+
+    fallback = {"shape": "irregular", "dimensions": None, "gift_name": text.strip()}
 
     client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     try:
         response = await client.chat.completions.create(
             model="gpt-4o",
             messages=[
-                {"role": "system", "content": SHAPE_CLASSIFICATION_PROMPT},
-                {"role": "user", "content": gift_name},
+                {"role": "system", "content": GIFT_ANALYSIS_PROMPT},
+                {"role": "user", "content": text},
             ],
-            max_tokens=10,
+            max_tokens=200,
             temperature=0,
+            response_format={"type": "json_object"},
         )
-        result = (response.choices[0].message.content or "").strip().lower()
-        if result not in ("regular", "irregular"):
-            logger.warning("GPT вернул неожиданный ответ: %s, используем irregular", result)
-            result = "irregular"
+        raw = response.choices[0].message.content or ""
     except Exception as e:
-        logger.error("Ошибка классификации подарка: %s", e)
-        result = "irregular"
+        logger.error("Ошибка запроса analyze_gift к OpenAI: %s", e)
+        return fallback
 
-    _shape_cache[cache_key] = result
-    logger.info("Классификация подарка: %s → %s", gift_name, result)
-    return result
+    parsed = _parse_analysis_response(raw)
+    if parsed is None:
+        logger.warning("GPT вернул невалидный JSON для analyze_gift: %r", raw)
+        return fallback
+
+    _analysis_cache[cache_key] = parsed
+    logger.info("Разбор подарка: %s → %s", text, parsed)
+    return parsed
+
+
+async def classify_gift_shape(gift_name: str) -> str:
+    """
+    Обёртка над analyze_gift для обратной совместимости.
+    Возвращает только форму ('regular' или 'irregular').
+    """
+    result = await analyze_gift(gift_name)
+    return result["shape"]
 
 
 # Глобальный экземпляр клиента

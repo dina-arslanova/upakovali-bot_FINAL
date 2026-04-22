@@ -1,15 +1,17 @@
 """Хендлеры команд /start, /help, /cancel, /status, /order."""
 
+import json
 import logging
 
 from aiogram import Bot, Router, F
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from bot.config import settings
 from bot.keyboards.reply import get_start_keyboard
 from bot.states.order import OrderStates
+from bot.utils.moysklad import moysklad_client
 
 logger = logging.getLogger(__name__)
 
@@ -103,9 +105,8 @@ async def cmd_status(message: Message, state: FSMContext) -> None:
         OrderStates.choosing_box_design.state: "Выбор дизайна коробки",
         OrderStates.choosing_warehouse.state: "Выбор склада",
         OrderStates.showing_price.state: "Расчёт стоимости",
-        OrderStates.choosing_recipient.state: "Пожелания",
+        OrderStates.choosing_recipient.state: "Получатель",
         OrderStates.choosing_occasion.state: "Выбор повода",
-        OrderStates.entering_extra_notes.state: "Дополнительные пожелания",
         OrderStates.confirming_order.state: "Подтверждение заказа",
         OrderStates.free_chat.state: "Свободный диалог",
     }
@@ -164,3 +165,65 @@ async def start_free_chat(message: Message, state: FSMContext) -> None:
         "Задайте ваш вопрос, и я постараюсь помочь! 😊\n"
         "Чтобы вернуться к расчёту упаковки, нажмите /order"
     )
+
+
+@router.message(Command("refresh_catalog"))
+async def cmd_refresh_catalog(message: Message) -> None:
+    """Сбрасывает все кеши МС и показывает свежий прайс услуг."""
+    moysklad_client.clear_cache()
+    try:
+        summary = await moysklad_client.dump_wrap_services_for_operator()
+    except Exception as e:
+        summary = f"(не удалось получить прайс: {e})"
+    await message.answer(
+        "🔄 Кеш сброшен. Следующий запрос в бота подтянет свежие товары "
+        "и цены из Мой склад.\n\n" + summary,
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("debug_stock"))
+async def cmd_debug_stock(
+    message: Message, bot: Bot, command: CommandObject
+) -> None:
+    """Диагностическая команда (только для администратора): дампит сырой JSON
+    ответов Мой склад в чат оператора, чтобы понять реальную структуру полей.
+
+    Использование: /debug_stock [article]
+    Если артикул передан — фильтры применяются к нему, иначе берутся первые строки.
+    """
+    if message.from_user.id != settings.OPERATOR_CHAT_ID and message.chat.id != settings.OPERATOR_CHAT_ID:
+        return
+
+    article = (command.args or "").strip() or None
+    await message.answer(
+        f"🔍 Собираю дамп структуры API Мой склад"
+        + (f" для артикула {article}" if article else "")
+        + "…"
+    )
+
+    try:
+        dump = await moysklad_client.debug_raw_responses(article)
+    except Exception as e:
+        await message.answer(f"❌ Ошибка запроса: {e}")
+        return
+
+    for key in ("product", "stock_all", "stock_bystore"):
+        payload = dump.get(key, {})
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        header = f"📄 <b>{key}</b>"
+        # Telegram ограничивает сообщение ~4096 символами
+        chunk_size = 3500
+        chunks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)] or [""]
+        for idx, chunk in enumerate(chunks):
+            prefix = header + (f" (часть {idx + 1}/{len(chunks)})" if len(chunks) > 1 else "")
+            try:
+                await bot.send_message(
+                    settings.OPERATOR_CHAT_ID,
+                    f"{prefix}\n<pre>{chunk}</pre>",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.error("[debug_stock] Не удалось отправить %s: %s", key, e)
+
+    await message.answer("✅ Дамп отправлен в чат оператора")

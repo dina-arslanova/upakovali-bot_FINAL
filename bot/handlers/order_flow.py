@@ -1,14 +1,26 @@
-"""FSM-сценарий сбора заказа — полный диалог от описания подарка до подтверждения."""
+"""FSM-сценарий сбора заказа.
+
+Вся справочная информация (коробки, бумага, ленты, услуги упаковки,
+остатки, картинки) берётся из API Мой склад в реальном времени —
+никакого хардкода в коде и JSON-файлах.
+"""
+
+from __future__ import annotations
 
 import asyncio
 import logging
-import re
+import random
 import uuid
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
-from aiogram import Bot, Router, F
+MSK_TZ = timezone(timedelta(hours=3))
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatAction
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -18,35 +30,36 @@ from aiogram.types import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import settings
+from bot.constants import MAX_ORDER_QUANTITY
 from bot.keyboards.reply import (
-    get_box_design_button,
     get_confirmation_keyboard,
     get_design_choice_prompt_keyboard,
-    get_extra_notes_keyboard,
-    get_free_chat_keyboard,
     get_occasion_keyboard,
     get_operator_keyboard,
-    get_packaging_type_keyboard_regular,
     get_packaging_type_keyboard_irregular,
+    get_packaging_type_keyboard_regular,
     get_price_result_keyboard,
     get_quantity_keyboard,
     get_recipient_keyboard,
     get_start_keyboard,
     get_warehouse_keyboard,
-    get_wishes_prompt_keyboard,
 )
 from bot.states.order import OrderStates
-from bot.utils.gpt import classify_gift_shape
-from bot.utils.moysklad import moysklad_client, STOCK_UNKNOWN
+from bot.utils.gallery import show_products_gallery
+from bot.utils.gpt import analyze_gift
+from bot.utils.moysklad import (
+    FOLDER_BOXES,
+    FOLDER_PAPER_U,
+    FOLDER_RIBBONS_SALE,
+    STOCK_UNKNOWN,
+    moysklad_client,
+)
 from bot.utils.pricing import (
-    find_box_type_and_size,
-    find_wrap_price,
+    MAX_PACK_SIZE,
+    calculate_price,
+    determine_wrap_type,
     format_price,
-    get_box_designs_for_size,
-    get_box_design_by_id,
     get_box_type_display,
-    get_unit_price,
-    get_wrap_prices_from_size,
     parse_dimensions,
 )
 from db.models import MessageLog, MessageRole, Order, OrderStatus, PackagingType
@@ -55,13 +68,12 @@ logger = logging.getLogger(__name__)
 
 router = Router(name="order_flow")
 
-# --- Маппинги для callback_data ---
+# --- Маппинги ---
 
 RECIPIENT_MAP = {
-    "recipient_female": ("female", "Девушка / Женщина"),
-    "recipient_male": ("male", "Мужчина"),
-    "recipient_girl": ("girl", "Девочка"),
-    "recipient_boy": ("boy", "Мальчик"),
+    "recipient_male": ("male", "Мужчине"),
+    "recipient_female": ("female", "Девушке"),
+    "recipient_child": ("child", "Ребёнку"),
 }
 
 OCCASION_MAP = {
@@ -80,36 +92,6 @@ PACKAGING_OPTION_DISPLAY = {
     "box_and_wrap": "Коробка + бумага + лента",
 }
 
-# --- Данные лент и бумаги ---
-
-RIBBONS = {
-    "shokoladnii": {"name": "Шоколадная", "url": "https://optim.tildacdn.com/stor6530-3732-4563-b132-363832336237/-/format/webp/85280025.png.webp"},
-    "belii": {"name": "Белая", "url": "https://optim.tildacdn.com/stor3738-3039-4164-b164-363838613065/-/format/webp/62825712.png.webp"},
-    "chernii": {"name": "Чёрная", "url": "https://optim.tildacdn.com/stor3561-6636-4363-a638-363464643662/-/format/webp/96457049.png.webp"},
-    "krasnii": {"name": "Красная", "url": "https://optim.tildacdn.com/stor3534-3331-4465-b166-313230383937/-/format/webp/80599481.png.webp"},
-}
-
-PAPERS = {
-    "gentle_blue_ribbons": {"name": "Gentle Blue Ribbons", "gender": "male", "url": "https://optim.tildacdn.com/stor3836-6139-4437-a332-633638343936/-/format/webp/16526233.jpg.webp"},
-    "confetti": {"name": "Confetti", "gender": "child", "url": "https://optim.tildacdn.com/stor3131-3732-4633-b030-613431396430/-/format/webp/42247842.jpg.webp"},
-    "pinki_stars": {"name": "Pinki Stars", "gender": "female", "url": "https://optim.tildacdn.com/stor3161-3561-4634-a165-346432363733/-/format/webp/55988942.jpg.webp"},
-    "glamping": {"name": "Glamping", "gender": "child", "url": "https://optim.tildacdn.com/stor6666-3239-4562-a630-326461323335/-/format/webp/51257516.jpg.webp"},
-    "blossom_blue": {"name": "Blossom Blue", "gender": "female", "url": "https://optim.tildacdn.com/stor3036-3262-4232-b836-663966383433/-/format/webp/11668449.jpg.webp"},
-    "outdoor_soul_escape": {"name": "Outdoor Soul Escape", "gender": "male", "url": "https://optim.tildacdn.com/stor3162-6334-4838-a134-336336623061/-/format/webp/39076272.jpg.webp"},
-}
-
-# Маппинг recipient_gender → допустимые gender бумаги
-PAPER_GENDER_MAP = {
-    "female": {"female"},
-    "male": {"male"},
-    "girl": {"child"},
-    "boy": {"child"},
-}
-
-RIBBON_DISPLAY = {k: v["name"] for k, v in RIBBONS.items()}
-PAPER_DISPLAY = {k: v["name"] for k, v in PAPERS.items()}
-
-# Ключевые слова техники для умного распознавания
 TECH_KEYWORDS = {
     "телефон", "смартфон", "айфон", "iphone", "samsung", "самсунг",
     "фотоаппарат", "камера", "ноутбук", "планшет", "ipad", "айпад",
@@ -118,70 +100,241 @@ TECH_KEYWORDS = {
     "полароид", "polaroid", "gopro", "гоупро", "дрон", "квадрокоптер",
 }
 
-
-def _extract_dimensions_from_text(text: str) -> tuple[str, tuple[float, float, float] | None]:
-    """
-    Пытается извлечь размеры из текста с названием подарка.
-    Возвращает (название_без_размеров, (l, w, h)) или (исходный_текст, None).
-    """
-    pattern = r'(\d+[.,]?\d*)\s*[xхХ×*\s,]+\s*(\d+[.,]?\d*)\s*[xхХ×*\s,]+\s*(\d+[.,]?\d*)'
-    match = re.search(pattern, text)
-    if match:
-        try:
-            dims = tuple(float(v.replace(",", ".")) for v in match.groups())
-            if all(0 < d <= 200 for d in dims):
-                name = text[:match.start()].strip().rstrip("-—–")
-                if not name:
-                    name = text
-                return name.strip(), dims
-        except ValueError:
-            pass
-    return text, None
+GALLERY_MAX_SHOWN = 10
+# Минимум вариантов коробок, которые стараемся показать. Если в группе
+# оптимального размера меньше — добираем из следующих, бóльших групп.
+MIN_BOX_VARIANTS = 3
 
 
 def _is_tech_item(text: str) -> bool:
-    """Проверяет, является ли подарок техникой."""
-    words = set(text.lower().split())
-    return bool(words & TECH_KEYWORDS)
+    return bool(set(text.lower().split()) & TECH_KEYWORDS)
+
+
+# ============================================================
+# Хелперы
+# ============================================================
+
+
+async def _send_wait(message: Message, text: str) -> Message | None:
+    try:
+        return await message.answer(text)
+    except Exception as e:
+        logger.warning("wait-сообщение не отправлено: %s", e)
+        return None
+
+
+async def _remove_wait(wait_msg: Message | None) -> None:
+    if wait_msg is None:
+        return
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def _keep_typing(bot: Bot, chat_id: int, action: str = ChatAction.UPLOAD_PHOTO):
+    """
+    Фоновая задача: повторяет chat_action каждые 4 секунды, чтобы клиент
+    видел «бот работает», пока длится долгий запрос. Telegram показывает
+    индикатор ~5 сек с момента action — с запасом.
+    """
+    stop = asyncio.Event()
+
+    async def _loop() -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    await bot.send_chat_action(chat_id, action)
+                except Exception as e:
+                    logger.debug("send_chat_action err: %s", e)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=4)
+                except asyncio.TimeoutError:
+                    continue
+        except asyncio.CancelledError:
+            pass
+
+    task = asyncio.create_task(_loop())
+    try:
+        yield
+    finally:
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+async def _collapse_buttons(callback: CallbackQuery, result_text: str) -> None:
+    try:
+        await callback.message.edit_text(result_text, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def _log_message(
+    session: AsyncSession, user_id: int, role: MessageRole, content: str
+) -> None:
+    try:
+        session.add(MessageLog(
+            telegram_user_id=user_id,
+            role=role,
+            content=content,
+        ))
+        await session.commit()
+    except Exception as e:
+        logger.error("Ошибка логирования сообщения: %s", e)
+
+
+def _format_product_id(p: dict) -> str:
+    """Человекочитаемый id товара для уведомления оператору."""
+    code = (p.get("code") or "").strip()
+    article = (p.get("article") or "").strip()
+    if article:
+        return f"код: {code} | арт: {article}"
+    return f"код: {code}" if code else "—"
+
+
+def _box_size_key(box: dict) -> tuple[int, int, int]:
+    """
+    Уникальный «отпечаток» габаритов коробки: тройка сторон, отсортированная
+    по убыванию. Коробки с одинаковыми тремя сторонами (независимо от того,
+    что назвали длиной/шириной/высотой) дают один и тот же ключ — это и есть
+    «один размер». (0,0,0) — если размеры неизвестны.
+    """
+    d = box.get("dimensions") or {}
+    try:
+        sides = sorted(
+            (int(d.get("length") or 0),
+             int(d.get("width") or 0),
+             int(d.get("height") or 0)),
+            reverse=True,
+        )
+    except (TypeError, ValueError):
+        return (0, 0, 0)
+    return (sides[0], sides[1], sides[2])
+
+
+def _box_max_side(box: dict) -> int:
+    """Максимальная сторона коробки — используется только для логов."""
+    return _box_size_key(box)[0]
+
+
+def _narrow_to_min_available_size(
+    boxes: list[dict],
+    quantity: int,
+    *,
+    min_variants: int = MIN_BOX_VARIANTS,
+) -> list[dict]:
+    """
+    Собирает подходящие коробки начиная с минимальной размерной группы.
+    Если в ней меньше `min_variants` дизайнов с остатками — добираем из
+    следующих групп по возрастанию, пока не наберём ≥ min_variants.
+
+    Группа = коробки с идентичными тремя сторонами (отсортированными по
+    убыванию). Группы сравниваются лексикографически: (40, 30, 5) идёт
+    раньше (40, 31, 16) — и гораздо раньше (40, 40, 40). То есть плоская
+    коробка выигрывает у куба при одинаковой максимальной стороне.
+
+    Пример для подарка 30×40×5, если в каталоге:
+      (40, 30, 5)   — 1 коробка с остатком   ← минимум, но мало
+      (40, 30, 10)  — 2 коробки с остатками  ← добираем
+      (40, 31, 16)  — 1 коробка с остатком   ← ещё добор до 3+
+    Результат: 4 коробки из трёх размерных групп, первая — плоская 40×30×5.
+
+    Внутри группы порядок сохраняем тот, в котором пришли.
+    """
+    if not boxes:
+        return []
+    keys = sorted({k for b in boxes if (k := _box_size_key(b)) != (0, 0, 0)})
+    collected: list[dict] = []
+    for key in keys:
+        group = [b for b in boxes if _box_size_key(b) == key]
+        available = [
+            b for b in group
+            if isinstance(b.get("stock"), dict) and b["stock"]["total"] >= quantity
+        ]
+        if available:
+            collected.extend(available)
+            if len(collected) >= min_variants:
+                break
+    return collected
+
+
+def _sample_for_gallery(
+    products: list[dict], max_shown: int, *, show_all: bool
+) -> list[dict]:
+    """
+    Выбирает подмножество товаров для показа, ДО загрузки картинок.
+    Случайные — если товаров больше лимита и show_all=False.
+    Нестандартные (is_nonstandard) показываем после стандартных.
+    """
+    standard = [p for p in products if not p.get("is_nonstandard")]
+    nonstandard = [p for p in products if p.get("is_nonstandard")]
+
+    if show_all or len(standard) <= max_shown:
+        shown_standard = list(standard)
+    else:
+        shown_standard = random.sample(standard, max_shown)
+
+    # нестандартных показываем сколько есть (но не раздуваем)
+    return shown_standard + nonstandard[:max_shown]
+
+
+def _short_product_summary(p: dict) -> dict:
+    """Упакованные данные товара для хранения в FSM-state.
+
+    image_bytes сохраняем прямо в state (MemoryStorage — в памяти процесса,
+    лишних 0.5МБ на продукт не мешают). Это нужно, чтобы в саммари заказа
+    переотправить картинку без повторного запроса к МС.
+    """
+    return {
+        "id": p["id"],
+        "uid": p["uid"],
+        "name": p["name"],
+        "display_name": p.get("display_name") or p["name"],
+        "kind": p.get("kind"),
+        "code": p.get("code"),
+        "article": p.get("article"),
+        "price": p.get("price", 0.0),
+        "image_bytes": p.get("image_bytes"),
+        "dimensions": p.get("dimensions"),
+        "stock": p.get("stock"),
+        "is_nonstandard": p.get("is_nonstandard", False),
+    }
 
 
 # ============================================================
 # Шаг 1 — Название подарка
 # ============================================================
 
+
 @router.message(OrderStates.entering_gift_name)
 async def on_gift_name(
-    message: Message, state: FSMContext, session: AsyncSession
+    message: Message, state: FSMContext, session: AsyncSession, bot: Bot
 ) -> None:
-    """Получено название подарка → умное распознавание размеров и формы."""
     raw_text = (message.text or "").strip()
     if not raw_text:
         await message.answer("Пожалуйста, опишите ваш подарок текстом.")
         return
 
     await _log_message(session, message.from_user.id, MessageRole.USER, raw_text)
+    # Оригинальный запрос клиента — нужен для уведомления оператору.
+    await state.update_data(raw_input=raw_text)
 
-    # Пытаемся извлечь размеры из текста
-    gift_name, extracted_dims = _extract_dimensions_from_text(raw_text)
+    wait_msg = await _send_wait(message, "🔍 Анализирую ваш подарок...")
+    try:
+        analysis = await analyze_gift(raw_text)
+    finally:
+        await _remove_wait(wait_msg)
 
-    if extracted_dims:
-        # Размеры найдены в тексте — предзаполняем и пропускаем шаг dimensions
-        l, w, h = extracted_dims
-        await message.answer("Анализирую ваш подарок...")
-        shape = await classify_gift_shape(gift_name)
-        await _log_message(
-            session, message.from_user.id, MessageRole.ASSISTANT,
-            f"Классификация: {gift_name} → {shape}, размеры из текста: {l}×{w}×{h}",
-        )
-        await state.update_data(
-            gift_name=gift_name, gift_shape=shape,
-            dimensions=(l, w, h),
-        )
-        await _show_packaging_recommendation(message, gift_name, shape, state)
-        return
+    gift_name = analysis["gift_name"] or raw_text
+    shape = analysis["shape"]
+    dims = analysis["dimensions"]
 
-    # Проверяем — это техника?
-    if _is_tech_item(raw_text):
+    if dims is None and _is_tech_item(raw_text):
         await state.update_data(gift_name=gift_name)
         await state.set_state(OrderStates.asking_tech_box)
         await message.answer(
@@ -196,12 +349,25 @@ async def on_gift_name(
         )
         return
 
-    # Обычный подарок → GPT-классификация
-    await message.answer("Анализирую ваш подарок...")
-    shape = await classify_gift_shape(gift_name)
+    if dims is not None:
+        length, width, height = dims
+        if max(length, width, height) > MAX_PACK_SIZE:
+            await _handle_oversized_gift(message, state, bot, (length, width, height))
+            return
+        await _log_message(
+            session, message.from_user.id, MessageRole.ASSISTANT,
+            f"Разбор: {gift_name} → {shape}, размеры: {length}×{width}×{height}",
+        )
+        await state.update_data(
+            gift_name=gift_name, gift_shape=shape,
+            dimensions=(length, width, height),
+        )
+        await _show_packaging_recommendation(message, gift_name, shape, state)
+        return
+
     await _log_message(
         session, message.from_user.id, MessageRole.ASSISTANT,
-        f"Классификация подарка: {gift_name} → {shape}",
+        f"Разбор подарка: {gift_name} → {shape}",
     )
     await state.update_data(gift_name=gift_name, gift_shape=shape)
     await _show_packaging_recommendation(message, gift_name, shape, state)
@@ -210,7 +376,6 @@ async def on_gift_name(
 async def _show_packaging_recommendation(
     message: Message, gift_name: str, shape: str, state: FSMContext
 ) -> None:
-    """Показывает рекомендацию типа упаковки по форме подарка."""
     if shape == "regular":
         await message.answer(
             f"🎁 Отлично! {gift_name} — подарок правильной формы.\n\n"
@@ -233,14 +398,14 @@ async def _show_packaging_recommendation(
 
 
 # ============================================================
-# Шаг 1.5 — Техника: в коробке или без?
+# Шаг 1.5 — Техника в коробке / без
 # ============================================================
+
 
 @router.callback_query(OrderStates.asking_tech_box, F.data == "tech_in_box")
 async def on_tech_in_box(
     callback: CallbackQuery, state: FSMContext, session: AsyncSession
 ) -> None:
-    """Техника в коробке → regular."""
     await callback.answer()
     data = await state.get_data()
     gift_name = data["gift_name"]
@@ -256,7 +421,6 @@ async def on_tech_in_box(
 async def on_tech_no_box(
     callback: CallbackQuery, state: FSMContext, session: AsyncSession
 ) -> None:
-    """Техника без коробки → irregular."""
     await callback.answer()
     data = await state.get_data()
     gift_name = data["gift_name"]
@@ -272,20 +436,21 @@ async def on_tech_no_box(
 # Шаг 2 — Тип упаковки
 # ============================================================
 
+
 @router.callback_query(
     OrderStates.choosing_packaging_type,
     F.data.in_({"packaging_wrap_only", "packaging_box_only", "packaging_box_and_wrap"}),
 )
 async def on_packaging_choice(callback: CallbackQuery, state: FSMContext) -> None:
-    """Выбран тип упаковки → размеры или сразу количество (если размеры уже есть)."""
     await callback.answer()
     option = callback.data.replace("packaging_", "")
-    await _collapse_buttons(callback, f"📦 Тип упаковки: {PACKAGING_OPTION_DISPLAY.get(option, option)}")
+    await _collapse_buttons(
+        callback, f"📦 Тип упаковки: {PACKAGING_OPTION_DISPLAY.get(option, option)}"
+    )
     await state.update_data(packaging_option=option)
 
     data = await state.get_data()
     if data.get("dimensions"):
-        # Размеры уже извлечены из текста на шаге 1
         dims = data["dimensions"]
         await callback.message.answer(
             f"✅ Зафиксированы размеры: {dims[0]}×{dims[1]}×{dims[2]} см\n\n"
@@ -304,23 +469,26 @@ async def on_packaging_choice(callback: CallbackQuery, state: FSMContext) -> Non
 
 
 # ============================================================
-# Шаг 3 — Размеры подарка
+# Шаг 3 — Размеры и количество
 # ============================================================
 
+
 @router.message(OrderStates.entering_dimensions)
-async def on_dimensions(message: Message, state: FSMContext) -> None:
-    """Обработка ввода размеров подарка."""
+async def on_dimensions(message: Message, state: FSMContext, bot: Bot) -> None:
     result = parse_dimensions(message.text or "")
     if result is None:
         await message.answer(
-            "❌ Не удалось распознать размеры. Пожалуйста, введите три числа — "
-            "длину, ширину и высоту в сантиметрах.\n\n"
-            "Пример: <code>30 20 15</code> или <code>30x20x15</code>",
+            "❌ Не удалось распознать размеры. Введите три числа через пробел или запятую.\n\n"
+            "Пример: <code>30 20 15</code>",
             parse_mode="HTML",
         )
         return
 
     length, width, height = result
+    if max(length, width, height) > MAX_PACK_SIZE:
+        await _handle_oversized_gift(message, state, bot, (length, width, height))
+        return
+
     await state.update_data(dimensions=(length, width, height))
     await state.set_state(OrderStates.entering_quantity)
     await message.answer(
@@ -330,25 +498,74 @@ async def on_dimensions(message: Message, state: FSMContext) -> None:
     )
 
 
-# ============================================================
-# Шаг 3 (продолжение) — Количество
-# ============================================================
+async def _handle_oversized_gift(
+    message: Message, state: FSMContext, bot: Bot,
+    dims: tuple[float, float, float],
+) -> None:
+    data = await state.get_data()
+    gift_name = data.get("gift_name", "—")
+    length, width, height = dims
+
+    await message.answer(
+        "📏 Размеры вашего подарка превышают 200 см — это нестандартный "
+        "крупногабаритный заказ.\n\n"
+        "Наш специалист свяжется с вами и подберёт индивидуальное решение! 📞",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Начать заново", callback_data="start_order"),
+        ]]),
+    )
+
+    user = message.from_user
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    try:
+        await bot.send_message(
+            settings.OPERATOR_CHAT_ID,
+            (
+                "🔔 <b>НЕСТАНДАРТНЫЙ ГАБАРИТ</b>\n"
+                f"Клиент: {username} (ID: {user.id})\n"
+                f"Подарок: {gift_name}\n"
+                f"Размеры: {length}×{width}×{height} см\n"
+                "Требуется индивидуальный расчёт"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error("Не удалось уведомить оператора о нестандартном габарите: %s", e)
+
+    await state.clear()
+
 
 @router.callback_query(OrderStates.entering_quantity, F.data == "quantity_1")
 async def on_quantity_one(
     callback: CallbackQuery, state: FSMContext, bot: Bot, session: AsyncSession
 ) -> None:
-    """Быстрый выбор: 1 подарок."""
     await callback.answer()
+    await _collapse_buttons(callback, "🔢 Количество: 1 подарок")
     await state.update_data(quantity=1)
     await _process_after_quantity(callback.message, state, bot, session)
+
+
+@router.callback_query(OrderStates.entering_quantity, F.data == "quantity_edit_dims")
+async def on_quantity_edit_dims(callback: CallbackQuery, state: FSMContext) -> None:
+    """Возврат к вводу размеров. Подарок и тип упаковки сохраняются в state."""
+    await callback.answer()
+    await _collapse_buttons(callback, "✏️ Возвращаемся к вводу размеров")
+    # Сбрасываем только dimensions (чтобы _handle_packaging_choice снова запросил их)
+    data = await state.get_data()
+    data.pop("dimensions", None)
+    await state.set_data(data)
+    await state.set_state(OrderStates.entering_dimensions)
+    await callback.message.answer(
+        "Введите новые размеры подарка в сантиметрах — длину, ширину и высоту.\n\n"
+        "Пример: <code>30 20 15</code>",
+        parse_mode="HTML",
+    )
 
 
 @router.message(OrderStates.entering_quantity)
 async def on_quantity_text(
     message: Message, state: FSMContext, bot: Bot, session: AsyncSession
 ) -> None:
-    """Обработка текстового ввода количества."""
     text = (message.text or "").strip()
     try:
         quantity = int(text)
@@ -356,24 +573,62 @@ async def on_quantity_text(
         await message.answer("❌ Пожалуйста, введите число (например: 5)")
         return
     if quantity <= 0:
-        await message.answer("❌ Количество должно быть больше нуля.")
+        await message.answer("❌ Количество должно быть больше нуля. Введите число.")
         return
-    if quantity > 10000:
-        await message.answer("❌ Для заказов свыше 10 000 шт свяжитесь с оператором.")
+    if quantity > MAX_ORDER_QUANTITY:
+        await _handle_oversized_quantity(message, state, bot, quantity)
         return
 
     await state.update_data(quantity=quantity)
     await _process_after_quantity(message, state, bot, session)
 
 
+async def _handle_oversized_quantity(
+    message: Message, state: FSMContext, bot: Bot, quantity: int,
+) -> None:
+    data = await state.get_data()
+    gift_name = data.get("gift_name", "—")
+    dims = data.get("dimensions", (0, 0, 0))
+
+    max_display = f"{MAX_ORDER_QUANTITY:,}".replace(",", " ")
+    await message.answer(
+        "📦 Это очень большой корпоративный заказ!\n"
+        f"Для заказов свыше {max_display} штук мы подбираем условия индивидуально.\n"
+        "Наш специалист свяжется с вами в ближайшее время 📞",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔄 Начать заново", callback_data="start_order"),
+        ]]),
+    )
+
+    user = message.from_user
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    try:
+        await bot.send_message(
+            settings.OPERATOR_CHAT_ID,
+            (
+                "🔔 <b>КРУПНЫЙ ЗАКАЗ</b>\n"
+                f"Клиент: {username} (ID: {user.id})\n"
+                f"Подарок: {gift_name}\n"
+                f"Размеры: {dims[0]}×{dims[1]}×{dims[2]} см\n"
+                f"Запрошенное количество: {quantity} шт\n"
+                "Требуется индивидуальный расчёт"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error("Не удалось уведомить оператора о крупном заказе: %s", e)
+
+    await state.clear()
+
+
 # ============================================================
-# Шаг 4 — РАЗВИЛКА ПО ТИПУ УПАКОВКИ
+# Шаг 4 — Развилка по типу упаковки
 # ============================================================
+
 
 async def _process_after_quantity(
     message: Message, state: FSMContext, bot: Bot, session: AsyncSession
 ) -> None:
-    """Маршрутизация после ввода количества."""
     data = await state.get_data()
     option = data["packaging_option"]
 
@@ -387,71 +642,40 @@ async def _process_after_quantity(
 # ВЕТКА А: Бумага + лента (без коробки)
 # ============================================================
 
+
 async def _handle_wrap_only(
     message: Message, state: FSMContext, bot: Bot
 ) -> None:
-    """Подбор упаковки бумага+лента по размерной формуле."""
     data = await state.get_data()
     dims = data["dimensions"]
     quantity = data["quantity"]
 
-    box_info = find_box_type_and_size(*dims)
-    wrap_type = box_info["type"]
-    required_size = box_info["size"]
+    wrap_type, required_size = determine_wrap_type(*dims)
 
-    if required_size > 200:
-        await message.answer(
-            "К сожалению, для подарка такого размера стандартная упаковка не подходит. "
-            "Наш специалист свяжется с вами! 📞"
-        )
-        await _notify_operator_custom(bot, message.from_user, dims, quantity, "бумага+лента")
-        await state.set_state(OrderStates.free_chat)
+    if required_size > MAX_PACK_SIZE:
+        await _reject_wrap(message, bot, dims, quantity, state)
         return
 
-    wrap_entry = find_wrap_price(wrap_type, required_size)
-    if wrap_entry is None:
-        await message.answer(
-            "К сожалению, не удалось подобрать упаковку. "
-            "Наш специалист свяжется с вами! 📞"
-        )
-        await _notify_operator_custom(bot, message.from_user, dims, quantity, "бумага+лента")
-        await state.set_state(OrderStates.free_chat)
+    wait_msg = await _send_wait(message, "🔢 Подбираю упаковку и считаю стоимость...")
+    try:
+        wrap_service = await moysklad_client.find_wrap_service(wrap_type, required_size)
+    finally:
+        await _remove_wait(wait_msg)
+
+    if wrap_service is None:
+        await _reject_wrap(message, bot, dims, quantity, state)
         return
 
-    stock = await moysklad_client.check_stock(wrap_entry["code"])
-    stock_text = ""
-
-    if stock == STOCK_UNKNOWN:
-        stock_text = "⚠️ Наличие уточните у оператора"
-    elif stock >= quantity:
-        stock_text = "✅ Упаковка есть в наличии"
-    else:
-        bigger = get_wrap_prices_from_size(wrap_type, wrap_entry["size"] + 1)
-        found = False
-        for entry in bigger:
-            s = await moysklad_client.check_stock(entry["code"])
-            if s >= quantity:
-                wrap_entry = entry
-                stock_text = (
-                    "✅ Упаковка есть в наличии\n"
-                    f"(подобран ближайший доступный размер: {entry['size']})"
-                )
-                found = True
-                break
-        if not found:
-            stock_text = "⚠️ Наличие уточните у оператора"
-
-    wrap_prices = await moysklad_client.get_prices(wrap_entry["code"])
-    unit_price = await moysklad_client.get_price_for_quantity(wrap_entry["code"], quantity)
+    base_price = wrap_service["price"]
+    unit_price = calculate_price(base_price, quantity)
     total_price = unit_price * quantity
 
     await state.update_data(
-        wrap_type=wrap_type,
-        wrap_code=wrap_entry["code"],
-        wrap_size=wrap_entry["size"],
-        wrap_retail=wrap_prices["retail"],
-        wrap_from_30=wrap_prices["from_30"],
-        wrap_from_100=wrap_prices["from_100"],
+        wrap_service=_short_product_summary(wrap_service) | {
+            "wrap_type": wrap_service["wrap_type"],
+            "size": wrap_service["size"],
+        },
+        wrap_base_price=base_price,
         wrap_unit_price=unit_price,
         wrap_total_price=total_price,
         total_price=total_price,
@@ -461,188 +685,247 @@ async def _handle_wrap_only(
     await state.set_state(OrderStates.showing_price)
     await message.answer(
         f"🎀 <b>Упаковка подобрана!</b>\n"
-        f"Тип: {type_display} {wrap_entry['size']}\n\n"
+        f"Тип: {type_display} {wrap_service['size']}\n\n"
         f"💰 <b>Стоимость:</b> {format_price(unit_price)} ₽/шт\n"
-        f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>\n\n"
-        f"{stock_text}",
+        f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>",
         parse_mode="HTML",
         reply_markup=get_price_result_keyboard(),
     )
+
+
+async def _reject_wrap(
+    message: Message, bot: Bot,
+    dims: tuple, quantity: int, state: FSMContext,
+) -> None:
+    await message.answer(
+        "К сожалению, подходящей упаковки в наличии нет. "
+        "Наш специалист свяжется с вами! 📞"
+    )
+    await _notify_operator_custom(bot, message.from_user, dims, quantity, "бумага+лента")
+    await state.set_state(OrderStates.free_chat)
 
 
 # ============================================================
 # ВЕТКА Б: Коробка / Коробка + бумага + лента
 # ============================================================
 
+
 async def _handle_box_selection(
     message: Message, state: FSMContext, bot: Bot
 ) -> None:
-    """Подбор коробки: определение размера и показ дизайнов."""
+    """
+    Для коробок: сначала показываем клиенту найденные подходящие коробки
+    до вопросов о получателе/поводе (быстрая обратная связь, что у нас что-то
+    есть). После выбора коробки → дальше стандартные пожелания.
+    """
     data = await state.get_data()
     dims = data["dimensions"]
     quantity = data["quantity"]
 
-    box_info = find_box_type_and_size(*dims)
-    box_type = box_info["type"]
-    required_size = box_info["size"]
-
-    if required_size > 200:
-        await message.answer(
-            "К сожалению, для подарка такого размера стандартные коробки не подходят. "
-            "Наш специалист свяжется с вами! 📞"
-        )
-        await _notify_operator_custom(bot, message.from_user, dims, quantity, "коробка")
-        await state.set_state(OrderStates.free_chat)
+    if max(dims) > MAX_PACK_SIZE:
+        await _reject_box(message, bot, dims, quantity, state)
         return
 
-    await state.update_data(box_type=box_type, box_size=required_size)
+    wait_msg = await _send_wait(message, "📦 Подбираю подходящие коробки...")
+    try:
+        async with _keep_typing(bot, message.chat.id):
+            candidates = await moysklad_client.find_suitable_boxes(
+                gift_l=dims[0], gift_w=dims[1], gift_h=dims[2],
+                quantity=quantity,
+            )
+            # Остатки — одним пакетным запросом на всю папку.
+            await moysklad_client.attach_stocks(candidates, folder_id=FOLDER_BOXES)
 
-    designs = get_box_designs_for_size(box_type, required_size)
-    if not designs:
-        await message.answer(
-            "К сожалению, коробок подходящего размера нет в каталоге. "
-            "Наш специалист свяжется с вами! 📞"
-        )
-        await _notify_operator_custom(bot, message.from_user, dims, quantity, "коробка")
-        await state.set_state(OrderStates.free_chat)
-        return
+            # Шаг 1: минимальный размер, где есть остатки.
+            min_size_group = _narrow_to_min_available_size(candidates, quantity)
 
-    codes = [d["id"] for d in designs]
-    stocks = await moysklad_client.check_stock_by_warehouse_multiple(codes)
+            if not min_size_group:
+                await _remove_wait(wait_msg)
+                await _reject_box(message, bot, dims, quantity, state)
+                return
 
-    available_designs = []
-    for d in designs:
-        stock_info = stocks.get(d["id"], {"total": STOCK_UNKNOWN, "warehouses": {}})
-        total_stock = stock_info["total"]
-        if total_stock == STOCK_UNKNOWN or total_stock < quantity:
-            continue
-        wh = stock_info["warehouses"]
-        stock_t = 0
-        stock_p = 0
-        for wh_name, wh_stock in wh.items():
-            name_lower = wh_name.lower()
-            if "таган" in name_lower:
-                stock_t += wh_stock
-            elif "плющ" in name_lower:
-                stock_p += wh_stock
-        available_designs.append((d, stock_t, stock_p, stock_info))
+            logger.info(
+                "[boxes] Подобрано %d коробок, минимальная группа %s: %d шт",
+                len(candidates), _box_size_key(min_size_group[0]), len(min_size_group),
+            )
 
-    if not available_designs:
-        await message.answer(
-            f"К сожалению, коробок размера {required_size} нет в достаточном количестве "
-            f"(нужно {quantity} шт). Наш специалист свяжется с вами! 📞"
-        )
-        await _notify_operator_custom(bot, message.from_user, dims, quantity, "коробка")
-        await state.set_state(OrderStates.free_chat)
-        return
+            # Шаг 2: качаем картинки сразу ДЛЯ ВСЕЙ min-группы.
+            # В МС поле has_image ненадёжно, а у variant без своей картинки
+            # fallback на parent product делается внутри fetch_image_bytes.
+            # Загружаем верхний лимит — до 2× max_shown, чтобы точно набрать 10
+            # с картинками даже если у половины их нет.
+            pool_with_images = min_size_group[: GALLERY_MAX_SHOWN * 2]
+            await moysklad_client.attach_image_bytes(pool_with_images)
 
-    design_codes = [d["id"] for d in designs]
-    all_prices = await moysklad_client.get_prices_multiple(design_codes)
+            # Шаг 3: отфильтровываем только те, у кого реально пришли bytes.
+            with_img = [p for p in pool_with_images if p.get("image_bytes")]
+            without_img = [p for p in pool_with_images if not p.get("image_bytes")]
+            logger.info(
+                "[boxes] Из пула %d коробок: с картинками %d, без — %d",
+                len(pool_with_images), len(with_img), len(without_img),
+            )
 
-    # Медиагруппа с фото коробок — caption с полным списком у первого фото
-    media = []
-    desc_lines = ["📦 <b>Доступные дизайны:</b>\n"]
-    for i, (design, stock_t, stock_p, stock_info) in enumerate(available_designs, 1):
-        prices = all_prices.get(design["id"], {"retail": 0, "from_30": 0, "from_100": 0})
-        if quantity >= 100:
-            unit_price = prices["from_100"]
-        elif quantity >= 30:
-            unit_price = prices["from_30"]
-        else:
-            unit_price = prices["retail"]
-        d_name = design["design"].replace("_", " ").title()
-        dims_str = f"{design['length']}×{design['width']}×{design['height']} см"
-        desc_lines.append(f"{i}. {d_name} — {dims_str} — {format_price(unit_price)} ₽/шт")
-        image_url = design.get("image_url", "")
-        if image_url:
-            media.append(InputMediaPhoto(media=image_url))
+            # Шаг 4: сэмплируем из имеющих картинки.
+            to_show = _sample_for_gallery(
+                with_img, GALLERY_MAX_SHOWN, show_all=False,
+            )
 
-    if media:
-        media[0] = InputMediaPhoto(
-            media=media[0].media,
-            caption="\n".join(desc_lines),
-            parse_mode="HTML",
-        )
-        try:
-            await bot.send_media_group(chat_id=message.chat.id, media=media)
-        except Exception as e:
-            logger.warning("Не удалось отправить медиагруппу коробок: %s", e)
+            # Если вообще ничего с картинками — показываем без фото (текст)
+            if not to_show and min_size_group:
+                logger.warning(
+                    "[boxes] Ни у одной из %d коробок нет картинки — "
+                    "показываем текстом",
+                    len(pool_with_images),
+                )
+                to_show = _sample_for_gallery(
+                    min_size_group, GALLERY_MAX_SHOWN, show_all=False,
+                )
 
-    # Кнопки выбора
-    rows = []
-    for i, (design, *_rest) in enumerate(available_designs, 1):
-        d_name = design["design"].replace("_", " ").title()
-        rows.append([InlineKeyboardButton(
-            text=f"{i}. {d_name}",
-            callback_data=f"design_{design['id']}",
-        )])
+            for i, p in enumerate(to_show, 1):
+                logger.info(
+                    "[box-preview] %d. %s | id=%s | img=%s",
+                    i, p.get("display_name") or p["name"], p["id"],
+                    bool(p.get("image_bytes")),
+                )
+    except Exception:
+        await _remove_wait(wait_msg)
+        raise
 
-    await message.answer(
-        "📦 <b>Выберите дизайн коробки:</b>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
-    await state.set_state(OrderStates.choosing_box_design)
+    await _present_box_gallery(message, state, bot, to_show, full_pool=min_size_group)
+    await _remove_wait(wait_msg)
 
 
-# ============================================================
-# Шаг 4Б — Выбор дизайна коробки
-# ============================================================
-
-@router.callback_query(OrderStates.choosing_box_design, F.data.startswith("design_"))
-async def on_design_chosen(callback: CallbackQuery, state: FSMContext) -> None:
-    """Клиент выбрал дизайн коробки."""
-    await callback.answer()
-    design_id = callback.data.replace("design_", "")
-    design = get_box_design_by_id(design_id)
-
-    if design is None:
-        await callback.message.answer("Дизайн не найден. Попробуйте выбрать другой.")
-        return
-
-    d_name = design["design"].replace("_", " ").title()
-    await _collapse_buttons(callback, f"📦 Коробка: {d_name}")
+async def _present_box_gallery(
+    message: Message, state: FSMContext, bot: Bot,
+    to_show: list[dict], *, full_pool: list[dict] | None = None,
+    show_all: bool = False,
+) -> None:
+    """
+    Показывает галерею уже пре-сэмплированных коробок (`to_show` — ровно то,
+    что поедет в медиагруппу). `full_pool` — весь набор минимальной группы,
+    нужен для кнопки «Показать все».
+    """
+    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
+    # Кандидатов для клика храним те, что на экране
+    await state.update_data(box_candidates=candidates_by_id)
 
     data = await state.get_data()
     quantity = data["quantity"]
 
-    prices = await moysklad_client.get_prices(design_id)
-    unit_price = await moysklad_client.get_price_for_quantity(design_id, quantity)
+    # Кнопка «Показать все» появляется только если в пуле минимальной группы
+    # больше коробок, чем мы сейчас отрисовали.
+    pool = full_pool or to_show
+    has_more = len(pool) > len(to_show) and not show_all
 
-    stock_info = await moysklad_client.check_stock_by_warehouse(design_id)
-    wh = stock_info["warehouses"]
+    await show_products_gallery(
+        bot=bot, chat_id=message.chat.id, products=to_show,
+        title="📦 <b>Подобрали для вас коробки:</b>",
+        button_prefix="box_",
+        quantity=quantity,
+        max_shown=GALLERY_MAX_SHOWN,
+        show_all_button=has_more,
+        show_trust_master=False,
+        prompt_text="📦 <b>Выберите дизайн коробки:</b>",
+    )
+    await state.set_state(OrderStates.choosing_box_design)
 
-    stock_t = 0
-    stock_p = 0
-    for wh_name, wh_stock in wh.items():
-        name_lower = wh_name.lower()
-        if "таган" in name_lower:
-            stock_t += wh_stock
-        elif "плющ" in name_lower:
-            stock_p += wh_stock
+
+async def _reject_box(
+    message: Message, bot: Bot,
+    dims: tuple, quantity: int, state: FSMContext,
+) -> None:
+    await message.answer(
+        "К сожалению, коробок подходящего размера в достаточном количестве "
+        "нет в наличии. Наш специалист свяжется с вами! 📞"
+    )
+    await _notify_operator_custom(bot, message.from_user, dims, quantity, "коробка")
+    await state.set_state(OrderStates.free_chat)
+
+
+# --- Callbacks для галереи коробок ---
+
+
+@router.callback_query(OrderStates.choosing_box_design, F.data == "box___all__")
+async def on_box_show_all(
+    callback: CallbackQuery, state: FSMContext, bot: Bot,
+) -> None:
+    """Показать все коробки МИНИМАЛЬНОГО размера (без сужения до 10 случайных)."""
+    await callback.answer()
+    data = await state.get_data()
+    dims = data["dimensions"]
+    quantity = data["quantity"]
+
+    wait_msg = await _send_wait(callback.message, "📦 Подгружаю все варианты...")
+    try:
+        async with _keep_typing(bot, callback.message.chat.id):
+            candidates = await moysklad_client.find_suitable_boxes(
+                gift_l=dims[0], gift_w=dims[1], gift_h=dims[2],
+                quantity=quantity,
+            )
+            await moysklad_client.attach_stocks(candidates, folder_id=FOLDER_BOXES)
+            min_size_group = _narrow_to_min_available_size(candidates, quantity)
+
+            if not min_size_group:
+                await _remove_wait(wait_msg)
+                await callback.message.answer(
+                    "Других вариантов с нужным количеством в наличии не нашлось."
+                )
+                return
+
+            # Здесь показываем ВСЮ группу минимального размера (до лимита галереи).
+            to_show = min_size_group[:GALLERY_MAX_SHOWN]
+            await moysklad_client.attach_image_bytes(to_show)
+    except Exception:
+        await _remove_wait(wait_msg)
+        raise
+
+    await _present_box_gallery(
+        callback.message, state, bot, to_show,
+        full_pool=min_size_group, show_all=True,
+    )
+    await _remove_wait(wait_msg)
+
+
+@router.callback_query(OrderStates.choosing_box_design, F.data.startswith("box_"))
+async def on_box_chosen(callback: CallbackQuery, state: FSMContext) -> None:
+    """Выбрана конкретная коробка."""
+    await callback.answer()
+    product_id = callback.data[len("box_"):]
+    if product_id in ("__all__", "__trust__"):
+        return
+
+    data = await state.get_data()
+    candidates = data.get("box_candidates") or {}
+    chosen = candidates.get(product_id)
+    if not chosen:
+        await callback.message.answer("Эта коробка уже недоступна. Попробуйте выбрать другую.")
+        return
+
+    # Сохраняем как основной product и считаем цену
+    quantity = data["quantity"]
+    unit_price = calculate_price(chosen["price"], quantity)
+    stock_info = chosen.get("stock") or {"Таганка": 0, "Плющиха": 0, "total": 0}
 
     await state.update_data(
-        selected_design_id=design_id,
-        selected_design_name=design["design"].replace("_", " ").title(),
-        box_code=design["id"],
-        box_name=design["name"],
-        box_length=design["length"],
-        box_width=design["width"],
-        box_height=design["height"],
-        box_retail=prices["retail"],
-        box_from_30=prices["from_30"],
-        box_from_100=prices["from_100"],
+        box_product=chosen,
+        box_base_price=chosen["price"],
         box_unit_price=unit_price,
-        stock_taganka=stock_t,
-        stock_plyushchikha=stock_p,
+        stock_taganka=stock_info.get("Таганка", 0),
+        stock_plyushchikha=stock_info.get("Плющиха", 0),
     )
 
-    both_available = stock_t >= quantity and stock_p >= quantity
+    display = chosen.get("display_name") or chosen["name"]
+    await _collapse_buttons(callback, f"📦 Коробка: {display}")
+
+    # Если коробка есть на обоих складах — спрашиваем, если нет — выбираем за клиента
+    t = stock_info.get("Таганка", 0)
+    p = stock_info.get("Плющиха", 0)
+    both_available = t >= quantity and p >= quantity
 
     if both_available:
         await state.set_state(OrderStates.choosing_warehouse)
         await callback.message.answer(
-            f"✅ Дизайн <b>{design['design'].replace('_', ' ').title()}</b> выбран!\n\n"
+            f"✅ Дизайн <b>{display}</b> выбран!\n\n"
             f"Эта коробка доступна в двух пунктах выдачи:\n"
             f"📍 Таганка\n"
             f"📍 Плющиха\n\n"
@@ -652,34 +935,23 @@ async def on_design_chosen(callback: CallbackQuery, state: FSMContext) -> None:
             reply_markup=get_warehouse_keyboard(),
         )
     else:
-        if stock_t >= quantity:
-            warehouse = "taganka"
-            wh_name = "Таганке"
-        elif stock_p >= quantity:
-            warehouse = "plyushchikha"
-            wh_name = "Плющихе"
+        if t >= quantity:
+            warehouse, wh_name = "taganka", "Таганке"
+        elif p >= quantity:
+            warehouse, wh_name = "plyushchikha", "Плющихе"
         else:
-            warehouse = "any"
-            wh_name = None
-
+            warehouse, wh_name = "any", None
         await state.update_data(warehouse=warehouse)
         if wh_name:
-            await callback.message.answer(
-                f"📍 Эта коробка есть только в пункте на {wh_name}",
-            )
+            await callback.message.answer(f"📍 Эта коробка есть только в пункте на {wh_name}")
         await _show_box_price(callback.message, state)
 
-
-# ============================================================
-# Шаг 4Б — Выбор склада
-# ============================================================
 
 @router.callback_query(
     OrderStates.choosing_warehouse,
     F.data.in_({"warehouse_taganka", "warehouse_plyushchikha"}),
 )
 async def on_warehouse_chosen(callback: CallbackQuery, state: FSMContext) -> None:
-    """Клиент выбрал пункт выдачи."""
     await callback.answer()
     warehouse = callback.data.replace("warehouse_", "")
     wh_display = {"taganka": "Таганка", "plyushchikha": "Плющиха"}.get(warehouse, warehouse)
@@ -688,16 +960,12 @@ async def on_warehouse_chosen(callback: CallbackQuery, state: FSMContext) -> Non
     await _show_box_price(callback.message, state)
 
 
-# ============================================================
-# Показ цены для коробки (box_only / box_and_wrap)
-# ============================================================
-
 async def _show_box_price(message: Message, state: FSMContext) -> None:
-    """Показывает итоговую стоимость для выбранной коробки."""
+    """Итоговая стоимость для коробки (+ бумага, если box_and_wrap)."""
     data = await state.get_data()
     quantity = data["quantity"]
     option = data["packaging_option"]
-    design_name = data["selected_design_name"]
+    box_product = data["box_product"]
     box_unit_price = data["box_unit_price"]
     warehouse = data.get("warehouse", "any")
 
@@ -709,49 +977,63 @@ async def _show_box_price(message: Message, state: FSMContext) -> None:
 
     total_price = box_unit_price * quantity
 
+    box_dims = box_product.get("dimensions") or {}
+    if box_dims:
+        dims_str = f"{box_dims['length']}×{box_dims['width']}×{box_dims['height']} см"
+    else:
+        dims_str = "размер уточнит мастер"
+
     lines = [
-        f"📦 <b>Коробка подобрана!</b>",
-        f"Дизайн: {design_name}",
-        f"Размер: {data['box_length']}×{data['box_width']}×{data['box_height']} см",
+        "📦 <b>Коробка подобрана!</b>",
+        f"Дизайн: {box_product.get('display_name') or box_product['name']}",
+        f"Размер: {dims_str}",
         f"📍 Пункт выдачи: {warehouse_display} <i>(доставка обсуждается с менеджером)</i>",
         "",
         f"💰 <b>Коробка:</b> {format_price(box_unit_price)} ₽/шт",
     ]
 
     if option == "box_and_wrap":
-        dims = data["dimensions"]
-        box_info = find_box_type_and_size(*dims)
-        wrap_type = box_info["type"]
-        wrap_entry = find_wrap_price(wrap_type, box_info["size"])
+        # Упаковка бумагой оборачивает КОРОБКУ, а не подарок напрямую —
+        # считаем тип/размер упаковки от габаритов выбранной коробки.
+        bd = box_product.get("dimensions") or {}
+        if bd.get("length") and bd.get("width") and bd.get("height"):
+            wrap_type, wrap_size = determine_wrap_type(
+                bd["length"], bd["width"], bd["height"]
+            )
+        else:
+            # У коробки нет размеров — fallback на подарок
+            wrap_type, wrap_size = determine_wrap_type(*data["dimensions"])
+        wait_msg = await _send_wait(message, "🔢 Подбираю упаковку бумагой...")
+        try:
+            wrap_service = await moysklad_client.find_wrap_service(wrap_type, wrap_size)
+        finally:
+            await _remove_wait(wait_msg)
 
-        if wrap_entry:
-            wrap_prices = await moysklad_client.get_prices(wrap_entry["code"])
-            wrap_unit = await moysklad_client.get_price_for_quantity(wrap_entry["code"], quantity)
+        if wrap_service:
+            wrap_base = wrap_service["price"]
+            wrap_unit = calculate_price(wrap_base, quantity)
             wrap_total = wrap_unit * quantity
             total_price += wrap_total
 
             await state.update_data(
-                wrap_type=wrap_type,
-                wrap_code=wrap_entry["code"],
-                wrap_size=wrap_entry["size"],
-                wrap_retail=wrap_prices["retail"],
-                wrap_from_30=wrap_prices["from_30"],
-                wrap_from_100=wrap_prices["from_100"],
+                wrap_service=_short_product_summary(wrap_service) | {
+                    "wrap_type": wrap_service["wrap_type"],
+                    "size": wrap_service["size"],
+                },
+                wrap_base_price=wrap_base,
                 wrap_unit_price=wrap_unit,
                 wrap_total_price=wrap_total,
             )
-
             lines.append(
-                f"🎀 <b>Упаковка ({get_box_type_display(wrap_type)} {wrap_entry['size']}):</b> "
+                f"🎀 <b>Упаковка ({get_box_type_display(wrap_type)} {wrap_service['size']}):</b> "
                 f"{format_price(wrap_unit)} ₽/шт"
             )
+        else:
+            lines.append("⚠️ <i>Услуга упаковки бумагой уточняется у оператора</i>")
 
     await state.update_data(total_price=total_price)
 
-    lines.extend([
-        "",
-        f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>",
-    ])
+    lines += ["", f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>"]
 
     await state.set_state(OrderStates.showing_price)
     await message.answer(
@@ -762,12 +1044,12 @@ async def _show_box_price(message: Message, state: FSMContext) -> None:
 
 
 # ============================================================
-# Шаг 5 — Обработка кнопок после показа цены
+# Шаг 5 — После показа цены
 # ============================================================
+
 
 @router.callback_query(F.data == "price_ok")
 async def on_price_ok(callback: CallbackQuery, state: FSMContext) -> None:
-    """Цена подходит → пожелания (wrap/box+wrap) или сразу саммари (box_only)."""
     await callback.answer()
     await _collapse_buttons(callback, "✅ Цена подходит, продолжаем")
     data = await state.get_data()
@@ -779,38 +1061,41 @@ async def on_price_ok(callback: CallbackQuery, state: FSMContext) -> None:
         await state.update_data(
             recipient_gender=None, recipient_display=None,
             occasion=None, occasion_display=None,
-            extra_notes=None,
-            selected_ribbon=None, selected_paper=None,
+            paper_product=None, ribbon_product=None,
         )
         await _show_summary(callback.message, state)
     else:
-        await _ask_wishes(callback.message, state)
+        # Для wrap_only / box_and_wrap сразу спрашиваем получателя,
+        # без предварительного вопроса «добавить пожелания?».
+        await state.set_state(OrderStates.choosing_recipient)
+        await callback.message.answer(
+            "🎁 <b>Для кого подарок?</b>\n"
+            "Это поможет мастеру подобрать подходящий дизайн упаковки",
+            parse_mode="HTML",
+            reply_markup=get_recipient_keyboard(),
+        )
 
 
 @router.callback_query(F.data == "price_change_type")
 async def on_price_change_type(callback: CallbackQuery, state: FSMContext) -> None:
-    """Выбрать другой тип упаковки → возврат к шагу 2."""
     await callback.answer()
     data = await state.get_data()
     shape = data.get("gift_shape", "regular")
     gift_name = data.get("gift_name", "подарок")
 
-    if shape == "regular":
-        await callback.message.answer(
-            f"Выберите способ упаковки для «{gift_name}»:",
-            reply_markup=get_packaging_type_keyboard_regular(),
-        )
-    else:
-        await callback.message.answer(
-            f"Выберите способ упаковки для «{gift_name}»:",
-            reply_markup=get_packaging_type_keyboard_irregular(),
-        )
+    kb = (
+        get_packaging_type_keyboard_regular() if shape == "regular"
+        else get_packaging_type_keyboard_irregular()
+    )
+    await callback.message.answer(
+        f"Выберите способ упаковки для «{gift_name}»:",
+        reply_markup=kb,
+    )
     await state.set_state(OrderStates.choosing_packaging_type)
 
 
 @router.callback_query(F.data == "price_retry")
 async def on_price_retry(callback: CallbackQuery, state: FSMContext) -> None:
-    """Изменить размеры → возврат к шагу 3."""
     await callback.answer()
     await state.set_state(OrderStates.entering_dimensions)
     await callback.message.answer(
@@ -821,50 +1106,12 @@ async def on_price_retry(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 # ============================================================
-# Шаг 6 — Дополнительные пожелания (для wrap_only и box_and_wrap)
+# Шаг 6 — Получатель и повод (для wrap и box_and_wrap)
 # ============================================================
 
-async def _ask_wishes(message: Message, state: FSMContext) -> None:
-    """Спрашиваем, хочет ли клиент добавить пожелания."""
-    await state.set_state(OrderStates.choosing_recipient)
-    await message.answer(
-        "Хотите добавить пожелания к упаковке? "
-        "Это поможет мастеру сделать всё идеально 🎨",
-        reply_markup=get_wishes_prompt_keyboard(),
-    )
-
-
-@router.callback_query(OrderStates.choosing_recipient, F.data == "wishes_skip")
-async def on_wishes_skip(callback: CallbackQuery, state: FSMContext) -> None:
-    """Пропустить пожелания → выбор ленты/бумаги."""
-    await callback.answer()
-    await _collapse_buttons(callback, "✍️ Пожелания: пропущено")
-    await state.update_data(
-        recipient_gender=None, recipient_display=None,
-        occasion=None, occasion_display=None,
-        extra_notes=None,
-    )
-    await _ask_design_choice(callback.message, state)
-
-
-@router.callback_query(OrderStates.choosing_recipient, F.data == "wishes_add")
-async def on_wishes_add(callback: CallbackQuery, state: FSMContext) -> None:
-    """Добавить пожелания → выбор получателя."""
-    await callback.answer()
-    await _collapse_buttons(callback, "🎨 Дизайн: выбираю сам")
-    await callback.message.answer(
-        "🎁 <b>Для кого подарок?</b>\n"
-        "Это поможет мастеру подобрать подходящий дизайн упаковки",
-        parse_mode="HTML",
-        reply_markup=get_recipient_keyboard(),
-    )
-
-
-# --- Получатель ---
 
 @router.callback_query(OrderStates.choosing_recipient, F.data.startswith("recipient_"))
 async def on_recipient(callback: CallbackQuery, state: FSMContext) -> None:
-    """Обработка выбора получателя подарка."""
     await callback.answer()
     choice = callback.data
 
@@ -884,18 +1131,15 @@ async def on_recipient(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-# --- Повод ---
-
 @router.callback_query(OrderStates.choosing_occasion, F.data.startswith("occasion_"))
 async def on_occasion(callback: CallbackQuery, state: FSMContext) -> None:
-    """Обработка выбора повода для подарка."""
     await callback.answer()
     choice = callback.data
 
     if choice == "occasion_skip":
         await state.update_data(occasion=None, occasion_display=None)
         await _collapse_buttons(callback, "🎉 Какой повод: пропущено")
-        await _ask_extra_notes(callback.message, state)
+        await _ask_design_choice(callback.message, state)
     elif choice == "occasion_other":
         await state.update_data(occasion_custom=True)
         await _collapse_buttons(callback, "🎉 Какой повод: другое")
@@ -904,12 +1148,11 @@ async def on_occasion(callback: CallbackQuery, state: FSMContext) -> None:
         occasion_code, display = OCCASION_MAP[choice]
         await state.update_data(occasion=occasion_code, occasion_display=display)
         await _collapse_buttons(callback, f"🎉 Какой повод: {display}")
-        await _ask_extra_notes(callback.message, state)
+        await _ask_design_choice(callback.message, state)
 
 
 @router.message(OrderStates.choosing_occasion)
 async def on_occasion_custom_text(message: Message, state: FSMContext) -> None:
-    """Обработка текстового ввода повода (вариант «Другое»)."""
     data = await state.get_data()
     if data.get("occasion_custom"):
         text = (message.text or "").strip()
@@ -917,44 +1160,15 @@ async def on_occasion_custom_text(message: Message, state: FSMContext) -> None:
             await message.answer("Пожалуйста, введите повод для подарка:")
             return
         await state.update_data(occasion=text, occasion_display=text, occasion_custom=False)
-        await _ask_extra_notes(message, state)
-
-
-async def _ask_extra_notes(message: Message, state: FSMContext) -> None:
-    """Спрашиваем дополнительные пожелания."""
-    await state.set_state(OrderStates.entering_extra_notes)
-    await message.answer(
-        "Любые дополнительные пожелания — цвета, стиль, особые детали...",
-        reply_markup=get_extra_notes_keyboard(),
-    )
-
-
-@router.callback_query(OrderStates.entering_extra_notes, F.data == "notes_skip")
-async def on_notes_skip(callback: CallbackQuery, state: FSMContext) -> None:
-    """Нет пожеланий → выбор ленты/бумаги."""
-    await callback.answer()
-    await _collapse_buttons(callback, "💬 Пожелания: нет")
-    await state.update_data(extra_notes=None)
-    await _ask_design_choice(callback.message, state)
-
-
-@router.message(OrderStates.entering_extra_notes)
-async def on_notes_text(message: Message, state: FSMContext) -> None:
-    """Обработка текстовых пожеланий."""
-    text = (message.text or "").strip()
-    if not text:
-        await message.answer("Введите ваши пожелания или нажмите «Нет пожеланий».")
-        return
-    await state.update_data(extra_notes=text)
-    await _ask_design_choice(message, state)
+        await _ask_design_choice(message, state)
 
 
 # ============================================================
-# Шаг 6.5 — Выбор ленты и бумаги
+# Шаг 6.5 — Выбор бумаги и ленты
 # ============================================================
+
 
 async def _ask_design_choice(message: Message, state: FSMContext) -> None:
-    """Спрашиваем, хочет ли клиент выбрать дизайн бумаги и ленты."""
     await state.set_state(OrderStates.choosing_paper)
     await message.answer(
         "🎨 <b>Хотите выбрать дизайн бумаги и ленты?</b>\n"
@@ -966,220 +1180,325 @@ async def _ask_design_choice(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(OrderStates.choosing_paper, F.data == "design_trust_master")
 async def on_trust_master_paper(callback: CallbackQuery, state: FSMContext) -> None:
-    """Доверить выбор мастеру (на этапе бумаги) → итоговое саммари."""
     await callback.answer()
     await _collapse_buttons(callback, "🎨 Бумага и лента: доверяю мастеру")
-    await state.update_data(selected_ribbon=None, selected_paper=None)
+    await state.update_data(paper_product=None, ribbon_product=None)
     await _show_summary(callback.message, state)
 
 
 @router.callback_query(OrderStates.choosing_ribbon, F.data == "design_trust_master")
 async def on_trust_master_ribbon(callback: CallbackQuery, state: FSMContext) -> None:
-    """Доверить выбор мастеру (на этапе ленты) → итоговое саммари."""
     await callback.answer()
     await _collapse_buttons(callback, "🎀 Лента: доверяю мастеру")
-    await state.update_data(selected_ribbon=None)
+    await state.update_data(ribbon_product=None)
     await _show_summary(callback.message, state)
 
 
 @router.callback_query(OrderStates.choosing_paper, F.data == "design_choose")
 async def on_choose_design(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    """Показать варианты бумаги — медиагруппа + кнопки."""
     await callback.answer()
     await _collapse_buttons(callback, "🎨 Дизайн: выбираю сам")
     await _show_papers(callback.message, state, bot, show_all=False)
 
 
+CATALOG_FETCH_TIMEOUT = 15  # сек до показа ошибки + кнопки повтора
+
+
+def _get_retry_keyboard(retry_callback: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔄 Попробовать ещё раз", callback_data=retry_callback),
+    ]])
+
+
 async def _show_papers(
     message: Message, state: FSMContext, bot: Bot, show_all: bool
 ) -> None:
-    """Показывает варианты бумаги: медиагруппа + инлайн-кнопки."""
     data = await state.get_data()
     recipient = data.get("recipient_gender")
+    occasion = data.get("occasion")
+    quantity = data["quantity"]
 
-    if show_all or recipient is None:
-        papers_to_show = list(PAPERS.items())
-    else:
-        allowed_genders = PAPER_GENDER_MAP.get(recipient, set())
-        papers_to_show = [
-            (code, info) for code, info in PAPERS.items()
-            if info["gender"] in allowed_genders
-        ]
+    wait_msg = await _send_wait(message, "🎨 Загружаю доступную бумагу...")
+    to_show: list[dict] = []
+    filtered: list[dict] = []
 
-    # Медиагруппа с фото бумаги — caption у первого фото
-    media = []
-    desc_lines = ["📄 <b>Доступная бумага:</b>\n"]
-    for i, (code, info) in enumerate(papers_to_show, 1):
-        media.append(InputMediaPhoto(media=info["url"]))
-        desc_lines.append(f"{i}. {info['name']}")
-    if media:
-        media[0] = InputMediaPhoto(
-            media=media[0].media,
-            caption="\n".join(desc_lines),
-            parse_mode="HTML",
+    try:
+        async with _keep_typing(bot, message.chat.id):
+            papers = await asyncio.wait_for(
+                moysklad_client.get_products_in_folder(FOLDER_PAPER_U),
+                timeout=CATALOG_FETCH_TIMEOUT,
+            )
+
+            filtered = papers
+            if not show_all and (recipient or occasion):
+                filtered = [
+                    p for p in papers
+                    if _matches_gender(p, recipient) and _matches_occasion(p, occasion)
+                ]
+                if not filtered:
+                    filtered = papers
+
+            # Сэмплируем ДО загрузки картинок — иначе качаем 24×500КБ впустую.
+            to_show = _sample_for_gallery(
+                filtered, GALLERY_MAX_SHOWN, show_all=show_all,
+            )
+            await asyncio.wait_for(
+                moysklad_client.attach_image_bytes(to_show),
+                timeout=CATALOG_FETCH_TIMEOUT,
+            )
+    except asyncio.TimeoutError:
+        logger.warning("Загрузка бумаги: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+        await _remove_wait(wait_msg)
+        await message.answer(
+            "⚠️ Не удалось загрузить бумагу — каталог долго отвечает. "
+            "Попробуйте ещё раз или доверьте выбор мастеру.",
+            reply_markup=_get_retry_keyboard("paper_retry"),
         )
-        try:
-            await bot.send_media_group(chat_id=message.chat.id, media=media)
-        except Exception as e:
-            logger.warning("Не удалось отправить медиагруппу бумаги: %s", e)
+        return
 
-    # Кнопки выбора
-    rows = []
-    for i in range(0, len(papers_to_show), 2):
-        row = []
-        for j in range(2):
-            idx = i + j
-            if idx < len(papers_to_show):
-                code, info = papers_to_show[idx]
-                row.append(InlineKeyboardButton(
-                    text=f"{idx + 1}. {info['name']}",
-                    callback_data=f"paper_{code}",
-                ))
-        rows.append(row)
+    if not to_show:
+        await _remove_wait(wait_msg)
+        await message.answer(
+            "Пока не удалось получить список бумаги из каталога. "
+            "Мастер подберёт дизайн самостоятельно 🎨"
+        )
+        await _show_summary(message, state)
+        return
 
-    if not show_all and recipient is not None:
-        rows.append([InlineKeyboardButton(
-            text="🎨 Показать все варианты",
-            callback_data="paper_show_all",
-        )])
+    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
+    await state.update_data(paper_candidates=candidates_by_id)
 
-    rows.append([InlineKeyboardButton(
-        text="⏭ Доверяю мастеру",
-        callback_data="design_trust_master",
-    )])
-
-    await message.answer(
-        "📄 <b>Выберите бумагу:</b>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    # Сначала отправляем галерею, ПОТОМ удаляем wait — иначе пользователь
+    # видит «пустоту» пока идёт send_media_group.
+    await show_products_gallery(
+        bot=bot, chat_id=message.chat.id, products=to_show,
+        title="📄 <b>Доступная бумага:</b>",
+        button_prefix="paper_",
+        quantity=quantity,
+        max_shown=GALLERY_MAX_SHOWN,
+        show_all_button=not show_all and len(filtered) > GALLERY_MAX_SHOWN,
+        show_trust_master=True,
+        show_price=False,
+        prompt_text="📄 <b>Выберите бумагу:</b>",
     )
+    await _remove_wait(wait_msg)
 
 
-@router.callback_query(OrderStates.choosing_paper, F.data == "paper_show_all")
+@router.callback_query(OrderStates.choosing_paper, F.data == "paper_retry")
+async def on_paper_retry(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    await _collapse_buttons(callback, "🔄 Загружаю бумагу ещё раз…")
+    await _show_papers(callback.message, state, bot, show_all=False)
+
+
+@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon_retry")
+async def on_ribbon_retry(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    await _collapse_buttons(callback, "🔄 Загружаю ленты ещё раз…")
+    await _show_ribbons(callback.message, state, bot)
+
+
+@router.callback_query(OrderStates.choosing_paper, F.data == "paper___all__")
 async def on_paper_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    """Показать все варианты бумаги без фильтрации."""
     await callback.answer()
     await _show_papers(callback.message, state, bot, show_all=True)
 
 
+@router.callback_query(OrderStates.choosing_paper, F.data == "paper___trust__")
+async def on_paper_trust(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await _collapse_buttons(callback, "🎨 Бумага: доверяю мастеру")
+    await state.update_data(paper_product=None)
+    await state.set_state(OrderStates.choosing_ribbon)
+    await _show_ribbons(callback.message, state, callback.bot)
+
+
 @router.callback_query(OrderStates.choosing_paper, F.data.startswith("paper_"))
 async def on_paper_chosen(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    """Выбрана бумага → показать ленты."""
     await callback.answer()
-    paper_code = callback.data.replace("paper_", "")
-    paper_name = PAPER_DISPLAY.get(paper_code, paper_code)
-    await _collapse_buttons(callback, f"📄 Бумага: {paper_name}")
-    await state.update_data(selected_paper=paper_code, selected_paper_display=paper_name)
+    paper_id = callback.data[len("paper_"):]
+    if paper_id in ("__all__", "__trust__"):
+        return
+
+    data = await state.get_data()
+    candidates = data.get("paper_candidates") or {}
+    chosen = candidates.get(paper_id)
+    if not chosen:
+        await callback.message.answer("Эта бумага недоступна, выберите другую.")
+        return
+
+    await state.update_data(paper_product=chosen)
+    paper_display = chosen.get("display_name") or chosen["name"]
+    await _collapse_buttons(callback, f"📄 Бумага: {paper_display}")
     await state.set_state(OrderStates.choosing_ribbon)
     await _show_ribbons(callback.message, state, bot)
 
 
 async def _show_ribbons(message: Message, state: FSMContext, bot: Bot) -> None:
-    """Показывает варианты лент: медиагруппа + инлайн-кнопки."""
-    # Медиагруппа с фото лент — caption у первого фото
-    media = []
-    ribbon_items = list(RIBBONS.items())
-    desc_lines = ["🎀 <b>Доступные ленты:</b>\n"]
-    for i, (code, info) in enumerate(ribbon_items, 1):
-        media.append(InputMediaPhoto(media=info["url"]))
-        desc_lines.append(f"{i}. {info['name']}")
-    if media:
-        media[0] = InputMediaPhoto(
-            media=media[0].media,
-            caption="\n".join(desc_lines),
-            parse_mode="HTML",
+    data = await state.get_data()
+    quantity = data["quantity"]
+
+    wait_msg = await _send_wait(message, "🎀 Загружаю доступные ленты...")
+    to_show: list[dict] = []
+    ribbons: list[dict] = []
+
+    try:
+        async with _keep_typing(bot, message.chat.id):
+            # Папка «Ленты на продажу» содержит подпапки «Атлас» и «Репс» с
+            # конкретными цветами — тянем и корень и подпапки.
+            ribbons = await asyncio.wait_for(
+                moysklad_client.get_products_in_folder_tree(FOLDER_RIBBONS_SALE),
+                timeout=CATALOG_FETCH_TIMEOUT,
+            )
+            # Сэмплируем ДО загрузки картинок: 32 ленты × 2-3 МБ = ~75 МБ иначе.
+            to_show = _sample_for_gallery(
+                ribbons, GALLERY_MAX_SHOWN, show_all=False,
+            )
+            await asyncio.wait_for(
+                moysklad_client.attach_image_bytes(to_show),
+                timeout=CATALOG_FETCH_TIMEOUT,
+            )
+    except asyncio.TimeoutError:
+        logger.warning("Загрузка лент: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+        await _remove_wait(wait_msg)
+        await message.answer(
+            "⚠️ Не удалось загрузить ленты — каталог долго отвечает. "
+            "Попробуйте ещё раз или доверьте выбор мастеру.",
+            reply_markup=_get_retry_keyboard("ribbon_retry"),
         )
-        try:
-            await bot.send_media_group(chat_id=message.chat.id, media=media)
-        except Exception as e:
-            logger.warning("Не удалось отправить медиагруппу лент: %s", e)
+        return
 
-    # Кнопки выбора
-    rows = []
-    for i in range(0, len(ribbon_items), 2):
-        row = []
-        for j in range(2):
-            idx = i + j
-            if idx < len(ribbon_items):
-                code, info = ribbon_items[idx]
-                row.append(InlineKeyboardButton(
-                    text=f"{idx + 1}. {info['name']}",
-                    callback_data=f"ribbon_{code}",
-                ))
-        rows.append(row)
+    if not to_show:
+        await _remove_wait(wait_msg)
+        await message.answer(
+            "Пока не удалось получить список лент из каталога. "
+            "Мастер подберёт ленту самостоятельно 🎀"
+        )
+        await _show_summary(message, state)
+        return
 
-    rows.append([InlineKeyboardButton(
-        text="⏭ Доверяю мастеру",
-        callback_data="design_trust_master",
-    )])
+    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
+    await state.update_data(ribbon_candidates=candidates_by_id)
 
-    await message.answer(
-        "🎀 <b>Выберите ленту:</b>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    await show_products_gallery(
+        bot=bot, chat_id=message.chat.id, products=to_show,
+        title="🎀 <b>Доступные ленты:</b>",
+        button_prefix="ribbon_",
+        quantity=quantity,
+        max_shown=GALLERY_MAX_SHOWN,
+        show_all_button=len(ribbons) > GALLERY_MAX_SHOWN,
+        show_trust_master=True,
+        show_price=False,
+        prompt_text="🎀 <b>Выберите ленту:</b>",
     )
+    await _remove_wait(wait_msg)
+
+
+@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___all__")
+async def on_ribbon_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    # Для лент «показать все» совпадает с текущим поведением (нет фильтрации).
+    await _show_ribbons(callback.message, state, bot)
+
+
+@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___trust__")
+async def on_ribbon_trust(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await _collapse_buttons(callback, "🎀 Лента: доверяю мастеру")
+    await state.update_data(ribbon_product=None)
+    await _show_summary(callback.message, state)
 
 
 @router.callback_query(OrderStates.choosing_ribbon, F.data.startswith("ribbon_"))
 async def on_ribbon_chosen(callback: CallbackQuery, state: FSMContext) -> None:
-    """Выбрана лента → итоговое саммари."""
     await callback.answer()
-    ribbon_code = callback.data.replace("ribbon_", "")
-    ribbon_name = RIBBON_DISPLAY.get(ribbon_code, ribbon_code)
-    await _collapse_buttons(callback, f"🎀 Лента: {ribbon_name}")
-    await state.update_data(selected_ribbon=ribbon_code, selected_ribbon_display=ribbon_name)
+    ribbon_id = callback.data[len("ribbon_"):]
+    if ribbon_id in ("__all__", "__trust__"):
+        return
+
+    data = await state.get_data()
+    candidates = data.get("ribbon_candidates") or {}
+    chosen = candidates.get(ribbon_id)
+    if not chosen:
+        await callback.message.answer("Эта лента недоступна, выберите другую.")
+        return
+
+    await state.update_data(ribbon_product=chosen)
+    ribbon_display = chosen.get("display_name") or chosen["name"]
+    await _collapse_buttons(callback, f"🎀 Лента: {ribbon_display}")
     await _show_summary(callback.message, state)
 
 
+def _matches_gender(product: dict, recipient: str | None) -> bool:
+    """True, если product подходит под выбранный gender или gender не задан."""
+    if not recipient:
+        return True
+    if recipient == "female":
+        return product.get("attr_female", False)
+    if recipient == "male":
+        return product.get("attr_male", False)
+    if recipient == "child":
+        return product.get("attr_child", False)
+    return True
+
+
+def _matches_occasion(product: dict, occasion: str | None) -> bool:
+    """True, если product имеет соответствующий boolean-атрибут."""
+    if not occasion:
+        return True
+    from bot.utils.moysklad import OCCASION_ATTR_NAMES, OCCASION_FALLBACK_ATTR
+    target = OCCASION_ATTR_NAMES.get(occasion, OCCASION_FALLBACK_ATTR)
+    attrs = product.get("attributes") or []
+    for a in attrs:
+        if a.get("name") == target and a.get("type") == "boolean" and a.get("value") is True:
+            return True
+    return False
+
+
 # ============================================================
-# Шаг 7 — Итоговое саммари
+# Шаг 7 — Саммари
 # ============================================================
 
+
 async def _show_summary(message: Message, state: FSMContext) -> None:
-    """Показывает итог заказа: медиагруппа выбранных элементов + текстовое саммари."""
     data = await state.get_data()
-    dims = data.get("dimensions", (0, 0, 0))
     quantity = data.get("quantity", 1)
     total_price = data.get("total_price", 0)
     option = data.get("packaging_option", "")
     option_display = PACKAGING_OPTION_DISPLAY.get(option, option)
 
-    # Медиагруппа из выбранных элементов
+    # Медиагруппа — коробка, бумага, лента (из image_bytes, см. _short_product_summary)
     media = []
     if option in ("box_only", "box_and_wrap"):
-        design_id = data.get("selected_design_id")
-        if design_id:
-            design = get_box_design_by_id(design_id)
-            if design and design.get("image_url"):
-                d_name = data.get("selected_design_name", "—")
-                box_dims = (
-                    f"{data.get('box_length', 0)}×"
-                    f"{data.get('box_width', 0)}×{data.get('box_height', 0)} см"
-                )
-                media.append(InputMediaPhoto(
-                    media=design["image_url"],
-                    caption=f"Коробка: {d_name} {box_dims}",
-                ))
+        bp = data.get("box_product") or {}
+        if bp.get("image_bytes"):
+            box_dims = bp.get("dimensions") or {}
+            dims_str = (
+                f"{box_dims['length']}×{box_dims['width']}×{box_dims['height']} см"
+                if box_dims else "размер уточнит мастер"
+            )
+            media.append(InputMediaPhoto(
+                media=BufferedInputFile(bp["image_bytes"], filename=f"{bp['id']}.jpg"),
+                caption=f"Коробка: {bp.get('display_name') or bp.get('name', '—')} {dims_str}",
+            ))
 
-    paper_code = data.get("selected_paper")
-    if paper_code and paper_code in PAPERS:
+    pp = data.get("paper_product") or {}
+    if pp.get("image_bytes"):
         media.append(InputMediaPhoto(
-            media=PAPERS[paper_code]["url"],
-            caption=f"Бумага: {PAPERS[paper_code]['name']}",
+            media=BufferedInputFile(pp["image_bytes"], filename=f"{pp['id']}.jpg"),
+            caption=f"Бумага: {pp.get('display_name') or pp.get('name', '—')}",
         ))
 
-    ribbon_code = data.get("selected_ribbon")
-    if ribbon_code and ribbon_code in RIBBONS:
+    rp = data.get("ribbon_product") or {}
+    if rp.get("image_bytes"):
         media.append(InputMediaPhoto(
-            media=RIBBONS[ribbon_code]["url"],
-            caption=f"Лента: {RIBBONS[ribbon_code]['name']}",
+            media=BufferedInputFile(rp["image_bytes"], filename=f"{rp['id']}.jpg"),
+            caption=f"Лента: {rp.get('display_name') or rp.get('name', '—')}",
         ))
 
     if media:
         try:
-            from aiogram import Bot
-            bot = message.bot
-            await bot.send_media_group(chat_id=message.chat.id, media=media)
+            await message.bot.send_media_group(chat_id=message.chat.id, media=media)
         except Exception as e:
             logger.warning("Не удалось отправить медиагруппу саммари: %s", e)
 
@@ -1187,51 +1506,53 @@ async def _show_summary(message: Message, state: FSMContext) -> None:
     lines = ["📋 <b>Итог вашего заказа:</b>\n"]
     lines.append(f"🎁 Подарок: {data.get('gift_name', '—')}")
     lines.append(f"🔢 Количество: {quantity} шт")
-
     lines.append(f"\n📦 <b>Упаковка:</b>")
     lines.append(f"  Тип: {option_display}")
 
     if option in ("box_only", "box_and_wrap"):
-        design_name = data.get("selected_design_name", "—")
-        box_dims = (
-            f"{data.get('box_length', 0)}×"
-            f"{data.get('box_width', 0)}×{data.get('box_height', 0)} см"
+        bp = data.get("box_product") or {}
+        dims = bp.get("dimensions") or {}
+        dims_str = (
+            f"{dims['length']}×{dims['width']}×{dims['height']} см"
+            if dims else "размер уточнит мастер"
         )
-        lines.append(f"  Коробка: {design_name} {box_dims}")
+        lines.append(
+            f"  Коробка: {bp.get('display_name') or bp.get('name', '—')} ({dims_str})"
+        )
 
     if option != "box_only":
-        paper_name = data.get("selected_paper_display")
-        if paper_name:
-            lines.append(f"  Бумага: {paper_name}")
-
-        ribbon_name = data.get("selected_ribbon_display")
-        if ribbon_name:
-            lines.append(f"  Лента: {ribbon_name}")
-
-    if option in ("wrap_only", "box_and_wrap"):
-        wrap_type = data.get("wrap_type", "flat")
-        wrap_size = data.get("wrap_size", "")
-        lines.append(f"  {get_box_type_display(wrap_type)} упаковка: {wrap_size}")
+        pp = data.get("paper_product")
+        if pp:
+            lines.append(f"  Бумага: {pp.get('display_name') or pp['name']}")
+        rp = data.get("ribbon_product")
+        if rp:
+            lines.append(f"  Лента: {rp.get('display_name') or rp['name']}")
+        ws = data.get("wrap_service")
+        if ws:
+            lines.append(
+                f"  {get_box_type_display(ws['wrap_type'])} упаковка: {ws['size']}"
+            )
 
     if option in ("box_only", "box_and_wrap"):
         warehouse = data.get("warehouse", "any")
-        wh_display = {"taganka": "Таганка", "plyushchikha": "Плющиха", "any": "Любой"}.get(warehouse, warehouse)
-        lines.append(f"📍 Пункт выдачи: {wh_display} <i>(доставка обсуждается с менеджером)</i>")
+        wh_display = {
+            "taganka": "Таганка",
+            "plyushchikha": "Плющиха",
+            "any": "Любой",
+        }.get(warehouse, warehouse)
+        lines.append(
+            f"📍 Пункт выдачи: {wh_display} "
+            f"<i>(доставка обсуждается с менеджером)</i>"
+        )
 
     lines.append(f"\n💰 Стоимость: {format_price(total_price)} ₽")
 
-    # Пожелания (только для wrap/box+wrap)
     if option != "box_only":
         details = []
-        recipient = data.get("recipient_display")
-        if recipient:
-            details.append(f"👤 Получатель: {recipient}")
-        occasion = data.get("occasion_display")
-        if occasion:
-            details.append(f"🎉 Повод: {occasion}")
-        extra_notes = data.get("extra_notes")
-        if extra_notes:
-            details.append(f"💬 Пожелания: {extra_notes}")
+        if data.get("recipient_display"):
+            details.append(f"👤 Получатель: {data['recipient_display']}")
+        if data.get("occasion_display"):
+            details.append(f"🎉 Повод: {data['occasion_display']}")
         if details:
             lines.append("")
             lines.extend(details)
@@ -1247,23 +1568,24 @@ async def _show_summary(message: Message, state: FSMContext) -> None:
 
 
 # ============================================================
-# Шаг 8 — Подтверждение и передача оператору
+# Шаг 8 — Подтверждение
 # ============================================================
+
 
 @router.callback_query(OrderStates.confirming_order, F.data == "confirm_yes")
 async def on_confirm_yes(
     callback: CallbackQuery, state: FSMContext, bot: Bot, session: AsyncSession
 ) -> None:
-    """Заказ подтверждён → сохраняем в БД и уведомляем оператора."""
     await callback.answer()
     data = await state.get_data()
     dims = data.get("dimensions", (0, 0, 0))
     option = data.get("packaging_option", "wrap_only")
 
-    if option == "wrap_only":
-        pkg_type = PackagingType.PAPER
-    else:
-        pkg_type = PackagingType.BOX
+    pkg_type = PackagingType.PAPER if option == "wrap_only" else PackagingType.BOX
+
+    box_product = data.get("box_product") or {}
+    paper_product = data.get("paper_product") or {}
+    ribbon_product = data.get("ribbon_product") or {}
 
     order = Order(
         telegram_user_id=callback.from_user.id,
@@ -1273,22 +1595,20 @@ async def on_confirm_yes(
         gift_name=data.get("gift_name"),
         gift_shape=data.get("gift_shape"),
         packaging_option=option,
-        gift_length_cm=dims[0],
-        gift_width_cm=dims[1],
-        gift_height_cm=dims[2],
+        gift_length_cm=dims[0], gift_width_cm=dims[1], gift_height_cm=dims[2],
         quantity=data.get("quantity"),
-        selected_box_code=data.get("box_code"),
-        selected_box_name=data.get("box_name"),
-        box_design=data.get("selected_design_name"),
+        selected_box_code=box_product.get("uid"),
+        selected_box_name=box_product.get("name"),
+        box_design=box_product.get("name"),
         warehouse=data.get("warehouse"),
-        price_retail=data.get("box_retail") or data.get("wrap_retail"),
-        price_from_30=data.get("box_from_30") or data.get("wrap_from_30"),
-        price_from_100=data.get("box_from_100") or data.get("wrap_from_100"),
+        price_retail=data.get("box_base_price") or data.get("wrap_base_price"),
+        price_from_30=None,
+        price_from_100=None,
         recipient_gender=data.get("recipient_gender"),
         occasion=data.get("occasion"),
-        extra_notes=data.get("extra_notes"),
-        selected_ribbon=data.get("selected_ribbon"),
-        selected_paper=data.get("selected_paper"),
+        extra_notes=None,
+        selected_ribbon=ribbon_product.get("uid"),
+        selected_paper=paper_product.get("uid"),
     )
     session.add(order)
     await session.commit()
@@ -1306,7 +1626,6 @@ async def on_confirm_yes(
 
 @router.callback_query(OrderStates.confirming_order, F.data == "confirm_edit")
 async def on_confirm_edit(callback: CallbackQuery, state: FSMContext) -> None:
-    """Изменить данные → возврат к вводу размеров."""
     await callback.answer()
     await state.set_state(OrderStates.entering_dimensions)
     await callback.message.answer(
@@ -1318,7 +1637,6 @@ async def on_confirm_edit(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(OrderStates.confirming_order, F.data == "confirm_restart")
 async def on_confirm_restart(callback: CallbackQuery, state: FSMContext) -> None:
-    """Начать заново → шаг 1."""
     await callback.answer()
     await state.clear()
     await state.set_state(OrderStates.entering_gift_name)
@@ -1332,42 +1650,52 @@ async def on_confirm_restart(callback: CallbackQuery, state: FSMContext) -> None
 # Уведомления оператору
 # ============================================================
 
+
 async def _notify_operator_order(
     bot: Bot, user, data: dict, order_id: uuid.UUID
 ) -> None:
-    """Отправляет уведомление оператору о новом подтверждённом заказе."""
     username = f"@{user.username}" if user.username else f"ID: {user.id}"
-    dims = data.get("dimensions", (0, 0, 0))
     quantity = data.get("quantity", 1)
     total_price = data.get("total_price", 0)
     option = data.get("packaging_option", "")
     option_display = PACKAGING_OPTION_DISPLAY.get(option, option)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    now = datetime.now(MSK_TZ).strftime("%Y-%m-%d %H:%M")
 
     warehouse = data.get("warehouse", "")
-    wh_display = {"taganka": "Таганка", "plyushchikha": "Плющиха", "any": "Любой"}.get(warehouse, "—")
+    wh_display = {
+        "taganka": "Таганка",
+        "plyushchikha": "Плющиха",
+        "any": "Любой",
+    }.get(warehouse, "—")
 
     lines = [
         f"🔔 <b>НОВЫЙ ЗАКАЗ</b> #{str(order_id)[:8]}",
         f"👤 Клиент: {username} (ID: {user.id})",
+    ]
+    raw_input = data.get("raw_input")
+    if raw_input:
+        lines.append(f"💬 Запрос клиента: {raw_input}")
+    lines.extend([
         f"🎁 Подарок: {data.get('gift_name', '—')}",
         f"📦 Упаковка: {option_display}",
-    ]
+    ])
 
-    if option in ("box_only", "box_and_wrap"):
-        design_name = data.get("selected_design_name", "—")
+    bp = data.get("box_product") or {}
+    if option in ("box_only", "box_and_wrap") and bp:
+        bd = bp.get("dimensions") or {}
+        dims_str = f"{bd['length']}×{bd['width']}×{bd['height']}" if bd else "—"
         lines.append(
-            f"  📦 Коробка {design_name} "
-            f"{data.get('box_length', 0)}×{data.get('box_width', 0)}×{data.get('box_height', 0)}: "
-            f"{format_price(data.get('box_unit_price', 0))} ₽/шт"
+            f"  📦 Коробка {bp.get('display_name') or bp.get('name', '—')} {dims_str}: "
+            f"{format_price(data.get('box_unit_price', 0))} ₽/шт "
+            f"[{_format_product_id(bp)}]"
         )
 
-    if option in ("wrap_only", "box_and_wrap"):
-        wrap_type = data.get("wrap_type", "flat")
-        wrap_size = data.get("wrap_size", "")
+    ws = data.get("wrap_service")
+    if option in ("wrap_only", "box_and_wrap") and ws:
         lines.append(
-            f"  🎀 Упаковка {get_box_type_display(wrap_type)} {wrap_size}: "
-            f"{format_price(data.get('wrap_unit_price', 0))} ₽/шт"
+            f"  🎀 Упаковка {get_box_type_display(ws['wrap_type'])} {ws['size']}: "
+            f"{format_price(data.get('wrap_unit_price', 0))} ₽/шт "
+            f"[{_format_product_id(ws)}]"
         )
 
     if option in ("box_only", "box_and_wrap"):
@@ -1378,35 +1706,30 @@ async def _notify_operator_order(
         f"💰 Сумма: {format_price(total_price)} ₽",
     ])
 
-    # Пожелания (только для wrap/box+wrap)
     if option != "box_only":
-        recipient = data.get("recipient_display")
-        if recipient:
-            lines.append(f"👤 Получатель: {recipient}")
+        if data.get("recipient_display"):
+            lines.append(f"👤 Получатель: {data['recipient_display']}")
+        if data.get("occasion_display"):
+            lines.append(f"🎉 Повод: {data['occasion_display']}")
+        pp = data.get("paper_product")
+        if pp:
+            lines.append(
+                f"📄 Бумага: {pp.get('display_name') or pp['name']} "
+                f"[{_format_product_id(pp)}]"
+            )
+        rp = data.get("ribbon_product")
+        if rp:
+            lines.append(
+                f"🎀 Лента: {rp.get('display_name') or rp['name']} "
+                f"[{_format_product_id(rp)}]"
+            )
 
-        occasion = data.get("occasion_display")
-        if occasion:
-            lines.append(f"🎉 Повод: {occasion}")
+    lines.append(f"🕐 {now} МСК")
 
-        extra_notes = data.get("extra_notes")
-        if extra_notes:
-            lines.append(f"💬 Пожелания: {extra_notes}")
-
-        ribbon = data.get("selected_ribbon_display")
-        if ribbon:
-            lines.append(f"🎀 Лента: {ribbon}")
-
-        paper = data.get("selected_paper_display")
-        if paper:
-            lines.append(f"📄 Бумага: {paper}")
-
-    lines.append(f"🕐 {now} UTC")
-
-    message_text = "\n".join(lines)
     try:
         await bot.send_message(
             settings.OPERATOR_CHAT_ID,
-            message_text,
+            "\n".join(lines),
             parse_mode="HTML",
             reply_markup=get_operator_keyboard(user.id),
         )
@@ -1417,7 +1740,6 @@ async def _notify_operator_order(
 async def _notify_operator_custom(
     bot: Bot, user, dims: tuple, quantity: int, order_type: str
 ) -> None:
-    """Уведомление оператора о нестандартном заказе."""
     username = f"@{user.username}" if user.username else f"ID: {user.id}"
     try:
         await bot.send_message(
@@ -1434,12 +1756,12 @@ async def _notify_operator_custom(
 
 
 # ============================================================
-# Callback для кнопок из свободного чата и оператора
+# Callbacks из GPT-чата и от оператора
 # ============================================================
+
 
 @router.callback_query(F.data == "start_order")
 async def on_start_order_from_chat(callback: CallbackQuery, state: FSMContext) -> None:
-    """Кнопка «Рассчитать упаковку» из GPT-чата."""
     await callback.answer()
     await state.set_state(OrderStates.entering_gift_name)
     await callback.message.answer(
@@ -1450,7 +1772,6 @@ async def on_start_order_from_chat(callback: CallbackQuery, state: FSMContext) -
 
 @router.callback_query(F.data == "main_menu")
 async def on_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    """Кнопка «Главное меню» — сброс и показ главного меню."""
     await callback.answer()
     await state.clear()
     await callback.message.answer(
@@ -1461,37 +1782,9 @@ async def on_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("op_take_"))
 async def on_operator_take(callback: CallbackQuery) -> None:
-    """Оператор нажал «Взял в работу»."""
     await callback.answer("Вы взяли заказ в работу ✅")
     await callback.message.edit_text(
-        callback.message.text + "\n\n✅ Взято в работу: " + (callback.from_user.full_name or "оператор"),
+        callback.message.text + "\n\n✅ Взято в работу: "
+        + (callback.from_user.full_name or "оператор"),
         parse_mode="HTML",
     )
-
-
-# ============================================================
-# Хелперы
-# ============================================================
-
-async def _collapse_buttons(callback: CallbackQuery, result_text: str) -> None:
-    """Убирает кнопки из сообщения и заменяет текст на результат выбора."""
-    try:
-        await callback.message.edit_text(result_text, parse_mode="HTML")
-    except Exception:
-        pass  # Может не удаться для фото-сообщений или уже отредактированных
-
-
-async def _log_message(
-    session: AsyncSession, user_id: int, role: MessageRole, content: str
-) -> None:
-    """Сохраняет сообщение в лог messages_log."""
-    try:
-        log_entry = MessageLog(
-            telegram_user_id=user_id,
-            role=role,
-            content=content,
-        )
-        session.add(log_entry)
-        await session.commit()
-    except Exception as e:
-        logger.error("Ошибка при логировании сообщения: %s", e)
