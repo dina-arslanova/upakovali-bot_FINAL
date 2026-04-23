@@ -1,17 +1,26 @@
-"""Хендлеры команд /start, /help, /cancel, /status, /order."""
+"""Хендлеры команд /start, /help, /cancel, /status, /order, /specialist."""
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Router, F
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.config import settings
-from bot.keyboards.reply import get_start_keyboard
+from bot.keyboards.reply import get_operator_keyboard, get_start_keyboard
 from bot.states.order import OrderStates
 from bot.utils.moysklad import moysklad_client
+
+MSK_TZ = timezone(timedelta(hours=3))
+SPECIALIST_BUTTON_TEXT = "👨‍💼 Связаться со специалистом"
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +41,19 @@ async def cmd_chatid(message: Message) -> None:
 async def cmd_start(message: Message, state: FSMContext) -> None:
     """Команда /start — приветствие и главное меню."""
     await state.clear()
+    kb = get_start_keyboard()
+    # Диагностика: если кто-то сообщил что у него не видна кнопка
+    # «Связаться со специалистом» — эта строка в логах покажет, что
+    # именно шлёт ЭТОТ процесс бота (пригодится, чтобы отличить «бот
+    # не перезапущен» от настоящего бага клавиатуры).
+    logger.info(
+        "[keyboard] /start → %s",
+        [b.text for row in kb.keyboard for b in row],
+    )
     await message.answer(
         "Привет! 👋 Я помогу рассчитать стоимость упаковки вашего подарка "
         "и подобрать подходящую коробку. Давайте начнём!",
-        reply_markup=get_start_keyboard(),
+        reply_markup=kb,
     )
 
 
@@ -164,6 +182,135 @@ async def start_free_chat(message: Message, state: FSMContext) -> None:
     await message.answer(
         "Задайте ваш вопрос, и я постараюсь помочь! 😊\n"
         "Чтобы вернуться к расчёту упаковки, нажмите /order"
+    )
+
+
+# --- Связь со специалистом ---
+# /specialist и кнопка «👨‍💼 Связаться со специалистом» доступны в любой момент:
+# команда — без фильтра по состоянию, поэтому перекрывает state-specific
+# хендлеры order_flow (start.router подключается раньше order_flow.router).
+
+
+async def _notify_operator_specialist_request(
+    bot: Bot, user, state: FSMContext, *, during_order: bool,
+) -> None:
+    now = datetime.now(MSK_TZ).strftime("%Y-%m-%d %H:%M")
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+
+    if during_order:
+        data = await state.get_data()
+        lines = [
+            "🔔 <b>ЗАПРОС СПЕЦИАЛИСТА В ПРОЦЕССЕ ЗАКАЗА</b>",
+            f"👤 Клиент: {username} (ID: {user.id})",
+        ]
+        if data.get("gift_name"):
+            lines.append(f"🎁 Подарок: {data['gift_name']}")
+        if data.get("packaging_option"):
+            # Избегаем циклического импорта: тянем словарь локально.
+            from bot.handlers.order_flow import PACKAGING_OPTION_DISPLAY
+            opt = data["packaging_option"]
+            lines.append(
+                f"📦 Упаковка: {PACKAGING_OPTION_DISPLAY.get(opt, opt)}"
+            )
+        if data.get("dimensions"):
+            d = data["dimensions"]
+            lines.append(f"📏 Размеры: {d[0]}×{d[1]}×{d[2]} см")
+        if data.get("quantity"):
+            lines.append(f"🔢 Количество: {data['quantity']} шт")
+        lines.append("💬 Клиент прервал заказ для связи со специалистом")
+        lines.append(f"🕐 {now} МСК")
+    else:
+        lines = [
+            "🔔 <b>ЗАПРОС СПЕЦИАЛИСТА</b>",
+            "",
+            f"👤 Клиент: {username} (ID: {user.id})",
+            "💬 Клиент хочет связаться со специалистом",
+            f"🕐 {now} МСК",
+        ]
+
+    try:
+        await bot.send_message(
+            settings.OPERATOR_CHAT_ID,
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=get_operator_keyboard(user.id),
+        )
+    except Exception as e:
+        logger.error("Не удалось уведомить оператора о запросе специалиста: %s", e)
+
+
+def _specialist_resume_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔄 Вернуться к заказу", callback_data="specialist_resume",
+        )],
+        [InlineKeyboardButton(
+            text="🏠 Главное меню", callback_data="specialist_home",
+        )],
+    ])
+
+
+async def _handle_specialist_request(
+    message: Message, state: FSMContext, bot: Bot,
+) -> None:
+    current_state = await state.get_state()
+    during_order = current_state is not None
+
+    await _notify_operator_specialist_request(
+        bot, message.from_user, state, during_order=during_order,
+    )
+
+    if during_order:
+        await message.answer(
+            "👨‍💼 Передаю вас специалисту! Он свяжется с вами в ближайшее время.\n\n"
+            "Если хотите продолжить оформление заказа — нажмите /start",
+            reply_markup=_specialist_resume_keyboard(),
+        )
+    else:
+        await message.answer(
+            "👨‍💼 Отлично! Наш специалист свяжется с вами в ближайшее время.\n"
+            "Мы работаем ежедневно с 10:00 до 20:00 🕐"
+        )
+
+
+@router.message(Command("specialist"))
+async def cmd_specialist(message: Message, state: FSMContext, bot: Bot) -> None:
+    """Связь со специалистом — работает из любого состояния FSM."""
+    await _handle_specialist_request(message, state, bot)
+
+
+@router.message(F.text == SPECIALIST_BUTTON_TEXT)
+async def on_specialist_button(
+    message: Message, state: FSMContext, bot: Bot,
+) -> None:
+    """Кнопка главного меню «👨‍💼 Связаться со специалистом»."""
+    await _handle_specialist_request(message, state, bot)
+
+
+@router.callback_query(F.data == "specialist_resume")
+async def on_specialist_resume(callback: CallbackQuery) -> None:
+    """Продолжить заказ с того же места — FSM не сбрасывали, просто прячем
+    кнопки из сообщения «передаю специалисту»."""
+    await callback.answer("Продолжаем! 👍")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "specialist_home")
+async def on_specialist_home(
+    callback: CallbackQuery, state: FSMContext,
+) -> None:
+    await callback.answer()
+    await state.clear()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(
+        "Выберите действие:",
+        reply_markup=get_start_keyboard(),
     )
 
 

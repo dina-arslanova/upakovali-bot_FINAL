@@ -104,6 +104,40 @@ GALLERY_MAX_SHOWN = 10
 # Минимум вариантов коробок, которые стараемся показать. Если в группе
 # оптимального размера меньше — добираем из следующих, бóльших групп.
 MIN_BOX_VARIANTS = 3
+# Общий таймаут на загрузку картинок одного набора товаров. Картинки весом
+# ~2-3 МБ через downloadHref качаются ~1 сек каждая, при параллелизме 5 это
+# ~4 сек на 10 лент — но МС иногда тормозит, поэтому 20.
+IMAGE_LOAD_TIMEOUT = 20
+
+
+async def _load_images_partial(products: list[dict]) -> list[dict]:
+    """
+    Качает картинки в products (мутирует key 'image_bytes') с общим таймаутом
+    IMAGE_LOAD_TIMEOUT и возвращает те, что успели загрузиться.
+
+    Важное отличие от прямого `attach_image_bytes` + `wait_for`: при таймауте
+    НЕ превращаем результат в «всё или ничего». Успевшие загрузиться товары
+    сохраняют свои bytes — и попадают в галерею. Остальные отсеиваются.
+
+    Параллелизм обеспечен внутри клиента МС (asyncio.gather в
+    attach_image_bytes + Semaphore(5) в fetch_image_bytes).
+    """
+    try:
+        await asyncio.wait_for(
+            moysklad_client.attach_image_bytes(products),
+            timeout=IMAGE_LOAD_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[images] таймаут %ds при загрузке %d картинок",
+            IMAGE_LOAD_TIMEOUT, len(products),
+        )
+    loaded = [p for p in products if p.get("image_bytes")]
+    logger.info(
+        "[images] загружено %d/%d картинок",
+        len(loaded), len(products),
+    )
+    return loaded
 
 
 def _is_tech_item(text: str) -> bool:
@@ -321,8 +355,14 @@ async def on_gift_name(
         return
 
     await _log_message(session, message.from_user.id, MessageRole.USER, raw_text)
-    # Оригинальный запрос клиента — нужен для уведомления оператору.
-    await state.update_data(raw_input=raw_text)
+    # Оригинальный запрос клиента + telegram-профиль — нужны для уведомления
+    # оператору даже если дальше идут callback-и (у них from_user может быть
+    # корректный, но для надёжности берём тот профиль, с которого начался заказ).
+    await state.update_data(
+        raw_input=raw_text,
+        telegram_user_id=message.from_user.id,
+        telegram_username=message.from_user.username,
+    )
 
     wait_msg = await _send_wait(message, "🔍 Анализирую ваш подарок...")
     try:
@@ -330,9 +370,26 @@ async def on_gift_name(
     finally:
         await _remove_wait(wait_msg)
 
-    gift_name = analysis["gift_name"] or raw_text
+    gift_name = analysis.get("gift_name")
     shape = analysis["shape"]
     dims = analysis["dimensions"]
+    extracted_qty = analysis.get("quantity")
+
+    # Если GPT не распознал конкретный предмет — переспрашиваем, сохраняя
+    # то, что уже удалось извлечь (например quantity из «50 наборов»).
+    if shape == "unknown" or not gift_name:
+        if extracted_qty:
+            await state.update_data(quantity=extracted_qty)
+        await message.answer(
+            "🎁 Подскажите, что именно будем упаковывать? "
+            "Например: книга, блендер, духи, игрушка..."
+        )
+        return
+
+    # quantity из первого сообщения → прокидываем в state, позже
+    # _process_after_quantity подхватит и пропустит шаг выбора количества.
+    if extracted_qty:
+        await state.update_data(quantity=extracted_qty)
 
     if dims is None and _is_tech_item(raw_text):
         await state.update_data(gift_name=gift_name)
@@ -441,7 +498,9 @@ async def on_tech_no_box(
     OrderStates.choosing_packaging_type,
     F.data.in_({"packaging_wrap_only", "packaging_box_only", "packaging_box_and_wrap"}),
 )
-async def on_packaging_choice(callback: CallbackQuery, state: FSMContext) -> None:
+async def on_packaging_choice(
+    callback: CallbackQuery, state: FSMContext, bot: Bot, session: AsyncSession,
+) -> None:
     await callback.answer()
     option = callback.data.replace("packaging_", "")
     await _collapse_buttons(
@@ -450,7 +509,21 @@ async def on_packaging_choice(callback: CallbackQuery, state: FSMContext) -> Non
     await state.update_data(packaging_option=option)
 
     data = await state.get_data()
-    if data.get("dimensions"):
+    has_dims = bool(data.get("dimensions"))
+    has_qty = bool(data.get("quantity"))
+
+    if has_dims and has_qty:
+        # И размеры и количество уже известны (например, извлечены GPT-ом или
+        # прилетели через callback) — пропускаем оба шага.
+        dims = data["dimensions"]
+        qty = data["quantity"]
+        await callback.message.answer(
+            f"✅ Размеры: {dims[0]}×{dims[1]}×{dims[2]} см · Количество: {qty} шт",
+        )
+        await _process_after_quantity(callback.message, state, bot, session)
+        return
+
+    if has_dims:
         dims = data["dimensions"]
         await callback.message.answer(
             f"✅ Зафиксированы размеры: {dims[0]}×{dims[1]}×{dims[2]} см\n\n"
@@ -474,7 +547,9 @@ async def on_packaging_choice(callback: CallbackQuery, state: FSMContext) -> Non
 
 
 @router.message(OrderStates.entering_dimensions)
-async def on_dimensions(message: Message, state: FSMContext, bot: Bot) -> None:
+async def on_dimensions(
+    message: Message, state: FSMContext, bot: Bot, session: AsyncSession,
+) -> None:
     result = parse_dimensions(message.text or "")
     if result is None:
         await message.answer(
@@ -490,6 +565,18 @@ async def on_dimensions(message: Message, state: FSMContext, bot: Bot) -> None:
         return
 
     await state.update_data(dimensions=(length, width, height))
+
+    # Если quantity уже известно (например, GPT извлёк из первого сообщения) —
+    # пропускаем шаг выбора количества.
+    data = await state.get_data()
+    if data.get("quantity"):
+        await message.answer(
+            f"✅ Размеры: {length}×{width}×{height} см · "
+            f"Количество: {data['quantity']} шт",
+        )
+        await _process_after_quantity(message, state, bot, session)
+        return
+
     await state.set_state(OrderStates.entering_quantity)
     await message.answer(
         f"✅ Размеры подарка: {length}×{width}×{height} см\n\n"
@@ -753,12 +840,10 @@ async def _handle_box_selection(
             # В МС поле has_image ненадёжно, а у variant без своей картинки
             # fallback на parent product делается внутри fetch_image_bytes.
             # Загружаем верхний лимит — до 2× max_shown, чтобы точно набрать 10
-            # с картинками даже если у половины их нет.
+            # с картинками даже если у половины их нет. Таймаут и partial-
+            # результаты — через _load_images_partial.
             pool_with_images = min_size_group[: GALLERY_MAX_SHOWN * 2]
-            await moysklad_client.attach_image_bytes(pool_with_images)
-
-            # Шаг 3: отфильтровываем только те, у кого реально пришли bytes.
-            with_img = [p for p in pool_with_images if p.get("image_bytes")]
+            with_img = await _load_images_partial(pool_with_images)
             without_img = [p for p in pool_with_images if not p.get("image_bytes")]
             logger.info(
                 "[boxes] Из пула %d коробок: с картинками %d, без — %d",
@@ -873,8 +958,11 @@ async def on_box_show_all(
                 return
 
             # Здесь показываем ВСЮ группу минимального размера (до лимита галереи).
-            to_show = min_size_group[:GALLERY_MAX_SHOWN]
-            await moysklad_client.attach_image_bytes(to_show)
+            # Берём с запасом — после фильтрации по успешно загруженным
+            # картинкам останется достаточно.
+            pool = min_size_group[: GALLERY_MAX_SHOWN * 2]
+            loaded = await _load_images_partial(pool)
+            to_show = loaded[:GALLERY_MAX_SHOWN] or min_size_group[:GALLERY_MAX_SHOWN]
     except Exception:
         await _remove_wait(wait_msg)
         raise
@@ -1182,7 +1270,10 @@ async def _ask_design_choice(message: Message, state: FSMContext) -> None:
 async def on_trust_master_paper(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await _collapse_buttons(callback, "🎨 Бумага и лента: доверяю мастеру")
-    await state.update_data(paper_product=None, ribbon_product=None)
+    await state.update_data(
+        paper_product=None, ribbon_product=None,
+        paper_trust_master=True, ribbon_trust_master=True,
+    )
     await _show_summary(callback.message, state)
 
 
@@ -1190,7 +1281,7 @@ async def on_trust_master_paper(callback: CallbackQuery, state: FSMContext) -> N
 async def on_trust_master_ribbon(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await _collapse_buttons(callback, "🎀 Лента: доверяю мастеру")
-    await state.update_data(ribbon_product=None)
+    await state.update_data(ribbon_product=None, ribbon_trust_master=True)
     await _show_summary(callback.message, state)
 
 
@@ -1201,13 +1292,7 @@ async def on_choose_design(callback: CallbackQuery, state: FSMContext, bot: Bot)
     await _show_papers(callback.message, state, bot, show_all=False)
 
 
-CATALOG_FETCH_TIMEOUT = 15  # сек до показа ошибки + кнопки повтора
-
-
-def _get_retry_keyboard(retry_callback: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🔄 Попробовать ещё раз", callback_data=retry_callback),
-    ]])
+CATALOG_FETCH_TIMEOUT = 15  # сек на получение списка товаров из МС
 
 
 async def _show_papers(
@@ -1219,7 +1304,6 @@ async def _show_papers(
     quantity = data["quantity"]
 
     wait_msg = await _send_wait(message, "🎨 Загружаю доступную бумагу...")
-    to_show: list[dict] = []
     filtered: list[dict] = []
 
     try:
@@ -1228,48 +1312,86 @@ async def _show_papers(
                 moysklad_client.get_products_in_folder(FOLDER_PAPER_U),
                 timeout=CATALOG_FETCH_TIMEOUT,
             )
-
-            filtered = papers
-            if not show_all and (recipient or occasion):
-                filtered = [
-                    p for p in papers
-                    if _matches_gender(p, recipient) and _matches_occasion(p, occasion)
-                ]
-                if not filtered:
-                    filtered = papers
-
-            # Сэмплируем ДО загрузки картинок — иначе качаем 24×500КБ впустую.
-            to_show = _sample_for_gallery(
-                filtered, GALLERY_MAX_SHOWN, show_all=show_all,
-            )
-            await asyncio.wait_for(
-                moysklad_client.attach_image_bytes(to_show),
-                timeout=CATALOG_FETCH_TIMEOUT,
-            )
     except asyncio.TimeoutError:
-        logger.warning("Загрузка бумаги: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+        logger.warning("Загрузка списка бумаги: таймаут %ds", CATALOG_FETCH_TIMEOUT)
         await _remove_wait(wait_msg)
         await message.answer(
-            "⚠️ Не удалось загрузить бумагу — каталог долго отвечает. "
-            "Попробуйте ещё раз или доверьте выбор мастеру.",
-            reply_markup=_get_retry_keyboard("paper_retry"),
+            "⚠️ Каталог бумаги долго отвечает. Мастер подберёт дизайн 🎨"
         )
+        await state.update_data(
+            paper_product=None, ribbon_product=None,
+            paper_trust_master=True, ribbon_trust_master=True,
+        )
+        await _show_summary(message, state)
         return
 
-    if not to_show:
+    filtered = papers
+    if not show_all and (recipient or occasion):
+        _log_paper_filter_diagnostics(papers, recipient, occasion)
+
+        # Каскад: (пол И повод) → пол → все. Ищем по максимально
+        # конкретному критерию, смягчаем только если пусто.
+        both = [
+            p for p in papers
+            if _matches_gender(p, recipient) and _matches_occasion(p, occasion)
+        ]
+        if both:
+            filtered = both
+            logger.info(
+                "[paper-filter] tier=both: %d бумаг", len(both),
+            )
+        else:
+            gender_only = [p for p in papers if _matches_gender(p, recipient)]
+            if gender_only:
+                filtered = gender_only
+                logger.info(
+                    "[paper-filter] tier=gender-only: %d бумаг "
+                    "(комбо пол+повод не дало результатов)",
+                    len(gender_only),
+                )
+            else:
+                filtered = papers
+                logger.info(
+                    "[paper-filter] tier=all: %d бумаг "
+                    "(ни комбо, ни пол не дали результатов)",
+                    len(papers),
+                )
+
+    # С запасом — отсеем тех, у кого картинка не загрузилась.
+    sampled = _sample_for_gallery(
+        filtered, GALLERY_MAX_SHOWN * 2, show_all=show_all,
+    )
+    if not sampled:
         await _remove_wait(wait_msg)
         await message.answer(
             "Пока не удалось получить список бумаги из каталога. "
             "Мастер подберёт дизайн самостоятельно 🎨"
         )
+        await state.update_data(
+            paper_product=None, paper_trust_master=True,
+        )
         await _show_summary(message, state)
         return
+
+    async with _keep_typing(bot, message.chat.id):
+        loaded = await _load_images_partial(sampled)
+
+    if not loaded:
+        await _remove_wait(wait_msg)
+        await message.answer(
+            "⚠️ Картинки бумаги не подгрузились. Мастер подберёт дизайн 🎨"
+        )
+        await state.update_data(
+            paper_product=None, paper_trust_master=True,
+        )
+        await _show_summary(message, state)
+        return
+
+    to_show = loaded[:GALLERY_MAX_SHOWN]
 
     candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
     await state.update_data(paper_candidates=candidates_by_id)
 
-    # Сначала отправляем галерею, ПОТОМ удаляем wait — иначе пользователь
-    # видит «пустоту» пока идёт send_media_group.
     await show_products_gallery(
         bot=bot, chat_id=message.chat.id, products=to_show,
         title="📄 <b>Доступная бумага:</b>",
@@ -1284,20 +1406,6 @@ async def _show_papers(
     await _remove_wait(wait_msg)
 
 
-@router.callback_query(OrderStates.choosing_paper, F.data == "paper_retry")
-async def on_paper_retry(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    await callback.answer()
-    await _collapse_buttons(callback, "🔄 Загружаю бумагу ещё раз…")
-    await _show_papers(callback.message, state, bot, show_all=False)
-
-
-@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon_retry")
-async def on_ribbon_retry(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    await callback.answer()
-    await _collapse_buttons(callback, "🔄 Загружаю ленты ещё раз…")
-    await _show_ribbons(callback.message, state, bot)
-
-
 @router.callback_query(OrderStates.choosing_paper, F.data == "paper___all__")
 async def on_paper_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
@@ -1308,7 +1416,7 @@ async def on_paper_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot
 async def on_paper_trust(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await _collapse_buttons(callback, "🎨 Бумага: доверяю мастеру")
-    await state.update_data(paper_product=None)
+    await state.update_data(paper_product=None, paper_trust_master=True)
     await state.set_state(OrderStates.choosing_ribbon)
     await _show_ribbons(callback.message, state, callback.bot)
 
@@ -1334,42 +1442,38 @@ async def on_paper_chosen(callback: CallbackQuery, state: FSMContext, bot: Bot) 
     await _show_ribbons(callback.message, state, bot)
 
 
-async def _show_ribbons(message: Message, state: FSMContext, bot: Bot) -> None:
+async def _show_ribbons(
+    message: Message, state: FSMContext, bot: Bot, *, show_all: bool = False,
+) -> None:
     data = await state.get_data()
     quantity = data["quantity"]
 
-    wait_msg = await _send_wait(message, "🎀 Загружаю доступные ленты...")
-    to_show: list[dict] = []
+    wait_msg = await _send_wait(message, "🎀 Загружаю список лент...")
     ribbons: list[dict] = []
-
     try:
         async with _keep_typing(bot, message.chat.id):
-            # Папка «Ленты на продажу» содержит подпапки «Атлас» и «Репс» с
-            # конкретными цветами — тянем и корень и подпапки.
             ribbons = await asyncio.wait_for(
                 moysklad_client.get_products_in_folder_tree(FOLDER_RIBBONS_SALE),
                 timeout=CATALOG_FETCH_TIMEOUT,
             )
-            # Сэмплируем ДО загрузки картинок: 32 ленты × 2-3 МБ = ~75 МБ иначе.
-            to_show = _sample_for_gallery(
-                ribbons, GALLERY_MAX_SHOWN, show_all=False,
-            )
-            await asyncio.wait_for(
-                moysklad_client.attach_image_bytes(to_show),
-                timeout=CATALOG_FETCH_TIMEOUT,
-            )
     except asyncio.TimeoutError:
-        logger.warning("Загрузка лент: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+        logger.warning("Загрузка списка лент: таймаут %ds", CATALOG_FETCH_TIMEOUT)
         await _remove_wait(wait_msg)
+        await state.update_data(ribbon_product=None, ribbon_trust_master=True)
         await message.answer(
-            "⚠️ Не удалось загрузить ленты — каталог долго отвечает. "
-            "Попробуйте ещё раз или доверьте выбор мастеру.",
-            reply_markup=_get_retry_keyboard("ribbon_retry"),
+            "⚠️ Каталог лент долго отвечает. Мастер подберёт ленту самостоятельно 🎀"
         )
+        await _show_summary(message, state)
         return
 
-    if not to_show:
+    # Сэмплируем чуть с запасом — если у части лент нет картинок в МС,
+    # после фильтрации останется хотя бы GALLERY_MAX_SHOWN.
+    sampled = _sample_for_gallery(
+        ribbons, GALLERY_MAX_SHOWN * 2, show_all=show_all,
+    )
+    if not sampled:
         await _remove_wait(wait_msg)
+        await state.update_data(ribbon_product=None, ribbon_trust_master=True)
         await message.answer(
             "Пока не удалось получить список лент из каталога. "
             "Мастер подберёт ленту самостоятельно 🎀"
@@ -1377,8 +1481,26 @@ async def _show_ribbons(message: Message, state: FSMContext, bot: Bot) -> None:
         await _show_summary(message, state)
         return
 
+    async with _keep_typing(bot, message.chat.id):
+        loaded = await _load_images_partial(sampled)
+
+    if not loaded:
+        await _remove_wait(wait_msg)
+        await state.update_data(ribbon_product=None, ribbon_trust_master=True)
+        await message.answer(
+            "⚠️ Картинки лент не подгрузились. Мастер подберёт ленту самостоятельно 🎀"
+        )
+        await _show_summary(message, state)
+        return
+
+    to_show = loaded[:GALLERY_MAX_SHOWN]
+
+    # Снапшот кандидатов ПОСЛЕ загрузки — иначе в state попадут None-байты,
+    # и саммари потом не сможет показать фото выбранной ленты.
     candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
     await state.update_data(ribbon_candidates=candidates_by_id)
+
+    await _remove_wait(wait_msg)
 
     await show_products_gallery(
         bot=bot, chat_id=message.chat.id, products=to_show,
@@ -1386,26 +1508,24 @@ async def _show_ribbons(message: Message, state: FSMContext, bot: Bot) -> None:
         button_prefix="ribbon_",
         quantity=quantity,
         max_shown=GALLERY_MAX_SHOWN,
-        show_all_button=len(ribbons) > GALLERY_MAX_SHOWN,
+        show_all_button=not show_all and len(ribbons) > GALLERY_MAX_SHOWN,
         show_trust_master=True,
         show_price=False,
         prompt_text="🎀 <b>Выберите ленту:</b>",
     )
-    await _remove_wait(wait_msg)
 
 
 @router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___all__")
 async def on_ribbon_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
-    # Для лент «показать все» совпадает с текущим поведением (нет фильтрации).
-    await _show_ribbons(callback.message, state, bot)
+    await _show_ribbons(callback.message, state, bot, show_all=True)
 
 
 @router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___trust__")
 async def on_ribbon_trust(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await _collapse_buttons(callback, "🎀 Лента: доверяю мастеру")
-    await state.update_data(ribbon_product=None)
+    await state.update_data(ribbon_product=None, ribbon_trust_master=True)
     await _show_summary(callback.message, state)
 
 
@@ -1429,30 +1549,79 @@ async def on_ribbon_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     await _show_summary(callback.message, state)
 
 
+def _bool_attrs(product: dict) -> dict[str, bool]:
+    """Плоский dict `{name: bool}` из attributes — удобен для фильтра и логов.
+
+    У МС атрибуты приходят списком `[{"name": ..., "type": ..., "value": ...}]`;
+    напрямую `attrs["Мужчине"]` не работает — сначала собираем dict.
+    """
+    out: dict[str, bool] = {}
+    for a in product.get("attributes") or []:
+        if a.get("type") == "boolean":
+            out[a.get("name") or ""] = bool(a.get("value"))
+    return out
+
+
+def _is_universal_gender(product: dict) -> bool:
+    """True, если у бумаги не выставлен ни один пол — считаем её подходящей всем."""
+    return not (
+        product.get("attr_male")
+        or product.get("attr_female")
+        or product.get("attr_child")
+    )
+
+
+def _is_universal_occasion(product: dict) -> bool:
+    """True, если у бумаги не выставлен ни один повод — подходит к любому."""
+    from bot.utils.moysklad import ALL_OCCASION_ATTRS
+    attrs = _bool_attrs(product)
+    return not any(attrs.get(name) for name in ALL_OCCASION_ATTRS)
+
+
 def _matches_gender(product: dict, recipient: str | None) -> bool:
-    """True, если product подходит под выбранный gender или gender не задан."""
     if not recipient:
         return True
+    if _is_universal_gender(product):
+        return True
     if recipient == "female":
-        return product.get("attr_female", False)
+        return bool(product.get("attr_female"))
     if recipient == "male":
-        return product.get("attr_male", False)
+        return bool(product.get("attr_male"))
     if recipient == "child":
-        return product.get("attr_child", False)
+        return bool(product.get("attr_child"))
     return True
 
 
 def _matches_occasion(product: dict, occasion: str | None) -> bool:
-    """True, если product имеет соответствующий boolean-атрибут."""
     if not occasion:
         return True
     from bot.utils.moysklad import OCCASION_ATTR_NAMES, OCCASION_FALLBACK_ATTR
+    if _is_universal_occasion(product):
+        return True
     target = OCCASION_ATTR_NAMES.get(occasion, OCCASION_FALLBACK_ATTR)
-    attrs = product.get("attributes") or []
-    for a in attrs:
-        if a.get("name") == target and a.get("type") == "boolean" and a.get("value") is True:
-            return True
-    return False
+    return _bool_attrs(product).get(target, False)
+
+
+def _log_paper_filter_diagnostics(
+    papers: list[dict], recipient: str | None, occasion: str | None,
+) -> None:
+    """Диагностика фильтра: показывает реальные имена и значения атрибутов,
+    чтобы быстро выявить рассинхрон между кодом и МС (например, атрибут
+    назван 'Мужской' а не 'Мужчине')."""
+    from bot.utils.moysklad import ALL_GENDER_ATTRS, ALL_OCCASION_ATTRS
+    logger.info(
+        "[paper-filter] recipient=%s occasion=%s | всего бумаг=%d",
+        recipient, occasion, len(papers),
+    )
+    for p in papers:
+        attrs = _bool_attrs(p)
+        gender_true = sorted(k for k in ALL_GENDER_ATTRS if attrs.get(k))
+        occasion_true = sorted(k for k in ALL_OCCASION_ATTRS if attrs.get(k))
+        logger.info(
+            "[paper-filter] %s | gender_true=%s occasion_true=%s | "
+            "all_attrs=%s",
+            p.get("name", "?"), gender_true, occasion_true, attrs,
+        )
 
 
 # ============================================================
@@ -1524,9 +1693,13 @@ async def _show_summary(message: Message, state: FSMContext) -> None:
         pp = data.get("paper_product")
         if pp:
             lines.append(f"  Бумага: {pp.get('display_name') or pp['name']}")
+        elif data.get("paper_trust_master"):
+            lines.append("  📄 Бумага: на усмотрение мастера")
         rp = data.get("ribbon_product")
         if rp:
             lines.append(f"  Лента: {rp.get('display_name') or rp['name']}")
+        elif data.get("ribbon_trust_master"):
+            lines.append("  🎀 Лента: на усмотрение мастера")
         ws = data.get("wrap_service")
         if ws:
             lines.append(
@@ -1621,6 +1794,9 @@ async def on_confirm_yes(
     )
 
     await _notify_operator_order(bot, callback.from_user, data, order.id)
+    # ВАЖНО: state.clear() только ПОСЛЕ отправки нотификации — в data может
+    # лежать telegram_user_id/telegram_username от самого раннего сообщения
+    # клиента (см. on_gift_name), и оно надёжнее чем callback.from_user.
     await state.clear()
 
 
@@ -1654,7 +1830,13 @@ async def on_confirm_restart(callback: CallbackQuery, state: FSMContext) -> None
 async def _notify_operator_order(
     bot: Bot, user, data: dict, order_id: uuid.UUID
 ) -> None:
-    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    # Предпочитаем данные, сохранённые в FSM в on_gift_name, — это гарантированно
+    # реальный клиент, а не кто-то из callback-ов (оператор, бот).
+    client_user_id = data.get("telegram_user_id") or user.id
+    client_username = data.get("telegram_username") or user.username
+    username = (
+        f"@{client_username}" if client_username else f"ID: {client_user_id}"
+    )
     quantity = data.get("quantity", 1)
     total_price = data.get("total_price", 0)
     option = data.get("packaging_option", "")
@@ -1670,15 +1852,20 @@ async def _notify_operator_order(
 
     lines = [
         f"🔔 <b>НОВЫЙ ЗАКАЗ</b> #{str(order_id)[:8]}",
-        f"👤 Клиент: {username} (ID: {user.id})",
+        f"👤 Клиент: {username} (ID: {client_user_id})",
     ]
     raw_input = data.get("raw_input")
     if raw_input:
         lines.append(f"💬 Запрос клиента: {raw_input}")
     lines.extend([
         f"🎁 Подарок: {data.get('gift_name', '—')}",
-        f"📦 Упаковка: {option_display}",
     ])
+    gift_dims = data.get("dimensions")
+    if gift_dims:
+        lines.append(
+            f"📏 Размеры подарка: {gift_dims[0]}×{gift_dims[1]}×{gift_dims[2]} см"
+        )
+    lines.append(f"📦 Упаковка: {option_display}")
 
     bp = data.get("box_product") or {}
     if option in ("box_only", "box_and_wrap") and bp:
@@ -1717,12 +1904,16 @@ async def _notify_operator_order(
                 f"📄 Бумага: {pp.get('display_name') or pp['name']} "
                 f"[{_format_product_id(pp)}]"
             )
+        elif data.get("paper_trust_master"):
+            lines.append("📄 Бумага: на усмотрение мастера (клиент не выбирал)")
         rp = data.get("ribbon_product")
         if rp:
             lines.append(
                 f"🎀 Лента: {rp.get('display_name') or rp['name']} "
                 f"[{_format_product_id(rp)}]"
             )
+        elif data.get("ribbon_trust_master"):
+            lines.append("🎀 Лента: на усмотрение мастера (клиент не выбирал)")
 
     lines.append(f"🕐 {now} МСК")
 
@@ -1731,7 +1922,7 @@ async def _notify_operator_order(
             settings.OPERATOR_CHAT_ID,
             "\n".join(lines),
             parse_mode="HTML",
-            reply_markup=get_operator_keyboard(user.id),
+            reply_markup=get_operator_keyboard(client_user_id),
         )
     except Exception as e:
         logger.error("Не удалось уведомить оператора: %s", e)

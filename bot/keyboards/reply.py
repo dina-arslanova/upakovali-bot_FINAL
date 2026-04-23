@@ -16,6 +16,7 @@ def get_start_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="📦 Рассчитать упаковку")],
             [KeyboardButton(text="❓ Задать вопрос")],
+            [KeyboardButton(text="👨‍💼 Связаться со специалистом")],
         ],
         resize_keyboard=True,
         one_time_keyboard=True,

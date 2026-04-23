@@ -28,6 +28,17 @@ async def main() -> None:
     """Запуск бота."""
     logger.info("Запуск бота «Упаковали Онлайн»...")
 
+    # Дамп кнопок главного меню — быстрый способ убедиться, что работающий
+    # процесс действительно содержит свежий билд. Если клиент сообщает
+    # «не вижу кнопку», первый вопрос — совпадает ли этот список с тем,
+    # что ожидалось.
+    from bot.keyboards.reply import get_start_keyboard
+    _start_kb = get_start_keyboard()
+    logger.info(
+        "[keyboard] startup main menu → %s",
+        [b.text for row in _start_kb.keyboard for b in row],
+    )
+
     # Инициализация бота
     bot = Bot(
         token=settings.TELEGRAM_BOT_TOKEN,

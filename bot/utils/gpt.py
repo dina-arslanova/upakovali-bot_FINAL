@@ -18,12 +18,25 @@ GIFT_ANALYSIS_PROMPT = """Ты помогаешь определить пара�
 Извлеки из сообщения пользователя:
 
 - shape: форма подарка — "regular" (куб/параллелепипед: книги, телефоны, коробки,
-  блендеры, чайники, конструкторы) или "irregular" (нестандартная: бутылки, букеты,
-  мягкие игрушки, одежда без коробки, музыкальные инструменты)
+  блендеры, чайники, конструкторы), "irregular" (нестандартная: бутылки, букеты,
+  мягкие игрушки, одежда без коробки, музыкальные инструменты) или "unknown"
+  (если в сообщении нет конкретного предмета — только ситуация/эмоции/отказ).
 - dimensions: три размера в см если они упомянуты, иначе null
-- gift_name: нормализованное название подарка в именительном падеже единственного числа
+- gift_name: нормализованное название предмета в именительном падеже единственного
+  числа. Если предмет в сообщении не назван — верни null.
+- quantity: целое число, если явно указано количество штук («50 наборов», «30 шт»),
+  иначе null. Игнорируй слова про получателей («для 3 детей»).
 
-ВАЖНО для shape:
+ВАЖНО — когда возвращать shape="unknown" и gift_name=null:
+- Клиент отказывается описывать: «не хочу говорить», «пока не знаю», «секрет».
+- Только ситуация без предмета: «Хочу упаковать подарок для мамы на день рождения»,
+  «нужна упаковка к 8 марта», «для корпоратива».
+- Количество без указания предмета: «50 одинаковых наборов для корпоративных
+  подарков» → shape="unknown", gift_name=null, quantity=50. Слово «набор» без
+  конкретики — НЕ предмет.
+- Пустое/бессмысленное сообщение.
+
+ВАЖНО для shape (когда предмет назван):
 - Всегда приводи существительное к именительному падежу перед классификацией
 - "картину", "картине", "картиной" → "картина" → regular
 - "бутылку", "бутылке", "бутылкой" → "бутылка" → irregular
@@ -43,7 +56,7 @@ GIFT_ANALYSIS_PROMPT = """Ты помогаешь определить пара�
 Если подарок составной ("шампанское + конфеты") — смотри на самый нестандартный элемент.
 
 Отвечай ТОЛЬКО валидным JSON без markdown и пояснений:
-{"shape": "regular"|"irregular", "dimensions": [L, W, H]|null, "gift_name": "название"}
+{"shape": "regular"|"irregular"|"unknown", "dimensions": [L, W, H]|null, "gift_name": "название"|null, "quantity": N|null}
 """
 
 # Максимальное количество сообщений в истории диалога
@@ -160,11 +173,21 @@ def _parse_analysis_response(raw: str) -> dict | None:
         return None
 
     shape = data.get("shape")
-    if shape not in ("regular", "irregular"):
+    if shape not in ("regular", "irregular", "unknown"):
         return None
 
-    gift_name = data.get("gift_name")
-    if not isinstance(gift_name, str) or not gift_name.strip():
+    gift_name_raw = data.get("gift_name")
+    if isinstance(gift_name_raw, str) and gift_name_raw.strip():
+        gift_name: str | None = gift_name_raw.strip()
+    elif gift_name_raw is None:
+        gift_name = None
+    else:
+        return None
+    # shape=unknown → gift_name обязан быть пуст (иначе модель себе противоречит).
+    if shape == "unknown":
+        gift_name = None
+    elif gift_name is None:
+        # Конкретная форма без названия — не доверяем, просим переспросить.
         return None
 
     dims_raw = data.get("dimensions")
@@ -180,10 +203,20 @@ def _parse_analysis_response(raw: str) -> dict | None:
             # Невалидные размеры — игнорируем, но всё равно принимаем shape+gift_name
             dimensions = None
 
+    qty_raw = data.get("quantity")
+    quantity: int | None = None
+    if isinstance(qty_raw, bool):
+        quantity = None
+    elif isinstance(qty_raw, int) and qty_raw > 0:
+        quantity = qty_raw
+    elif isinstance(qty_raw, float) and qty_raw > 0 and qty_raw.is_integer():
+        quantity = int(qty_raw)
+
     return {
         "shape": shape,
         "dimensions": dimensions,
-        "gift_name": gift_name.strip(),
+        "gift_name": gift_name,
+        "quantity": quantity,
     }
 
 
@@ -205,7 +238,12 @@ async def analyze_gift(text: str) -> dict:
         logger.info("Разбор подарка из кеша: %s → %s", text, _analysis_cache[cache_key])
         return _analysis_cache[cache_key]
 
-    fallback = {"shape": "irregular", "dimensions": None, "gift_name": text.strip()}
+    fallback = {
+        "shape": "irregular",
+        "dimensions": None,
+        "gift_name": text.strip(),
+        "quantity": None,
+    }
 
     client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     try:

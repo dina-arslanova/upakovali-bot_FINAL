@@ -174,7 +174,12 @@ async def show_products_gallery(
                 ))
         rows.append(row)
 
-    if show_all_button and len(standard) > max_shown:
+    # Кнопка «Показать все варианты» — полностью на усмотрение вызывающего
+    # кода. Раньше здесь был второй guard `len(standard) > max_shown`, но
+    # после рефакторинга загрузки картинок вызывающий передаёт УЖЕ обрезанный
+    # до max_shown список (products) — и guard всегда срабатывал False,
+    # скрывая кнопку даже когда полный пул больше. Теперь доверяем флагу.
+    if show_all_button:
         rows.append([InlineKeyboardButton(
             text="🔄 Показать все варианты",
             callback_data=f"{button_prefix}__all__",

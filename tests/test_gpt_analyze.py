@@ -40,6 +40,7 @@ class TestParseAnalysisResponse:
             "shape": "regular",
             "dimensions": (30.0, 20.0, 15.0),
             "gift_name": "книга",
+            "quantity": None,
         }
 
     def test_valid_without_dims(self):
@@ -48,7 +49,24 @@ class TestParseAnalysisResponse:
             "shape": "irregular",
             "dimensions": None,
             "gift_name": "бутылка",
+            "quantity": None,
         }
+
+    def test_unknown_shape_with_quantity(self):
+        raw = (
+            '{"shape": "unknown", "dimensions": null, '
+            '"gift_name": null, "quantity": 50}'
+        )
+        assert gpt._parse_analysis_response(raw) == {
+            "shape": "unknown",
+            "dimensions": None,
+            "gift_name": None,
+            "quantity": 50,
+        }
+
+    def test_regular_without_name_returns_none(self):
+        raw = '{"shape": "regular", "dimensions": null, "gift_name": null}'
+        assert gpt._parse_analysis_response(raw) is None
 
     def test_markdown_wrapped(self):
         raw = '```json\n{"shape": "regular", "dimensions": null, "gift_name": "книга"}\n```'
@@ -144,6 +162,7 @@ async def test_analyze_gift_falls_back_on_invalid_json():
         "shape": "irregular",
         "dimensions": None,
         "gift_name": "всякое",
+        "quantity": None,
     }
 
 
