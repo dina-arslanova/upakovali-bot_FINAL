@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     Enum,
     Float,
@@ -100,6 +101,17 @@ class Order(Base):
     # Выбор ленты и бумаги
     selected_ribbon: Mapped[str | None] = mapped_column(String(100), nullable=True)
     selected_paper: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+    # Аналитика отваливания: на каком шаге клиент в последний раз был активен,
+    # когда сработало уведомление в чат отвалившихся.
+    last_step: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    notified_abandoned: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false"
+    )
+    abandon_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Временные метки
     created_at: Mapped[datetime] = mapped_column(

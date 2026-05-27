@@ -26,5 +26,10 @@ class Settings(BaseSettings):
     # ID чата оператора для уведомлений
     OPERATOR_CHAT_ID: int
 
+    # ID отдельного чата для аналитики отвалившихся клиентов
+    # (тех, кто дошёл до выбора дизайна, но не подтвердил заказ).
+    # Если не задан — фича отключена.
+    ABANDONED_CHAT_ID: int | None = None
+
 
 settings = Settings()

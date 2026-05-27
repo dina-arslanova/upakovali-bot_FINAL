@@ -27,6 +27,7 @@ from aiogram.types import (
     InputMediaPhoto,
     Message,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import settings
@@ -53,6 +54,10 @@ from bot.utils.moysklad import (
     FOLDER_RIBBONS_SALE,
     STOCK_UNKNOWN,
     moysklad_client,
+)
+from bot.utils.order_persistence import (
+    mark_draft_confirmed_now,
+    upsert_draft_step,
 )
 from bot.utils.pricing import (
     MAX_PACK_SIZE,
@@ -107,7 +112,7 @@ MIN_BOX_VARIANTS = 3
 # Общий таймаут на загрузку картинок одного набора товаров. Картинки весом
 # ~2-3 МБ через downloadHref качаются ~1 сек каждая, при параллелизме 5 это
 # ~4 сек на 10 лент — но МС иногда тормозит, поэтому 20.
-IMAGE_LOAD_TIMEOUT = 20
+IMAGE_LOAD_TIMEOUT = 40
 
 
 async def _load_images_partial(products: list[dict]) -> list[dict]:
@@ -201,11 +206,41 @@ async def _keep_typing(bot: Bot, chat_id: int, action: str = ChatAction.UPLOAD_P
             pass
 
 
+async def _hide_buttons(callback: CallbackQuery) -> None:
+    """
+    Просто убирает клавиатуру с сообщения, на которое нажали, не меняя текст.
+    Защищает от двойного нажатия: после клика клиент уже не увидит другие
+    варианты с того же сообщения. Использовать в начале каждого callback-а,
+    где не подходят _collapse_buttons (надо сохранить текст) или
+    _select_and_confirm (надо отправить новое подтверждение).
+    """
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
 async def _collapse_buttons(callback: CallbackQuery, result_text: str) -> None:
     try:
         await callback.message.edit_text(result_text, parse_mode="HTML")
     except Exception:
         pass
+
+
+async def _select_and_confirm(callback: CallbackQuery, result_text: str) -> None:
+    """
+    Используется при выборе товара из пагинированной галереи.
+
+    Убирает клавиатуру с того сообщения, на кнопку которого нажал клиент
+    (оно может быть из любой страницы), а подтверждение выбора отправляет
+    как НОВОЕ сообщение в конец чата — чтобы оно не «зависало» в середине
+    переписки между страницами галереи.
+    """
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(result_text, parse_mode="HTML")
 
 
 async def _log_message(
@@ -288,7 +323,10 @@ def _narrow_to_min_available_size(
         group = [b for b in boxes if _box_size_key(b) == key]
         available = [
             b for b in group
-            if isinstance(b.get("stock"), dict) and b["stock"]["total"] >= quantity
+            if isinstance(b.get("stock"), dict) and (
+                b["stock"]["total"] >= quantity
+                or b["stock"]["total"] == STOCK_UNKNOWN  # API недоступен — показываем коробку
+            )
         ]
         if available:
             collected.extend(available)
@@ -297,24 +335,45 @@ def _narrow_to_min_available_size(
     return collected
 
 
-def _sample_for_gallery(
-    products: list[dict], max_shown: int, *, show_all: bool
+def _filter_papers_cascade(
+    papers: list[dict],
+    recipient: str | None,
+    occasion: str | None,
 ) -> list[dict]:
     """
-    Выбирает подмножество товаров для показа, ДО загрузки картинок.
-    Случайные — если товаров больше лимита и show_all=False.
-    Нестандартные (is_nonstandard) показываем после стандартных.
+    Применяет каскад фильтров к списку бумаги и возвращает подходящие.
+
+    Тиры (от строгого к мягкому):
+      1. пол И повод — оба совпадают;
+      2. пол И нейтральный повод (бумага без единого повода True);
+      3. только пол — повод игнорируем;
+      4. всё — если ни один тир не дал результата.
     """
-    standard = [p for p in products if not p.get("is_nonstandard")]
-    nonstandard = [p for p in products if p.get("is_nonstandard")]
+    if not (recipient or occasion):
+        return list(papers)
 
-    if show_all or len(standard) <= max_shown:
-        shown_standard = list(standard)
-    else:
-        shown_standard = random.sample(standard, max_shown)
+    _log_paper_filter_diagnostics(papers, recipient, occasion)
 
-    # нестандартных показываем сколько есть (но не раздуваем)
-    return shown_standard + nonstandard[:max_shown]
+    both = [p for p in papers if _matches_gender(p, recipient) and _matches_occasion(p, occasion)]
+    if both:
+        logger.info("[paper-filter] tier=both: %d бумаг", len(both))
+        return both
+
+    gender_neutral = [
+        p for p in papers
+        if _matches_gender(p, recipient) and _is_universal_occasion(p)
+    ]
+    if gender_neutral:
+        logger.info("[paper-filter] tier=gender+neutral-occasion: %d бумаг", len(gender_neutral))
+        return gender_neutral
+
+    gender_only = [p for p in papers if _matches_gender(p, recipient)]
+    if gender_only:
+        logger.info("[paper-filter] tier=gender-only: %d бумаг", len(gender_only))
+        return gender_only
+
+    logger.info("[paper-filter] tier=all: %d бумаг", len(papers))
+    return list(papers)
 
 
 def _short_product_summary(p: dict) -> dict:
@@ -394,6 +453,7 @@ async def on_gift_name(
     if dims is None and _is_tech_item(raw_text):
         await state.update_data(gift_name=gift_name)
         await state.set_state(OrderStates.asking_tech_box)
+        await upsert_draft_step(state, message.from_user, "asking_tech_box")
         await message.answer(
             f"📦 Техника обычно продаётся в прямоугольной коробке.\n"
             f"Ваш {gift_name} уже в коробке или без неё?",
@@ -452,6 +512,7 @@ async def _show_packaging_recommendation(
             reply_markup=get_packaging_type_keyboard_irregular(),
         )
     await state.set_state(OrderStates.choosing_packaging_type)
+    await upsert_draft_step(state, message.from_user, "choosing_packaging_type")
 
 
 # ============================================================
@@ -464,6 +525,7 @@ async def on_tech_in_box(
     callback: CallbackQuery, state: FSMContext, session: AsyncSession
 ) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     data = await state.get_data()
     gift_name = data["gift_name"]
     await _log_message(
@@ -479,6 +541,7 @@ async def on_tech_no_box(
     callback: CallbackQuery, state: FSMContext, session: AsyncSession
 ) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     data = await state.get_data()
     gift_name = data["gift_name"]
     await _log_message(
@@ -531,8 +594,10 @@ async def on_packaging_choice(
             reply_markup=get_quantity_keyboard(),
         )
         await state.set_state(OrderStates.entering_quantity)
+        await upsert_draft_step(state, callback.from_user, "entering_quantity")
     else:
         await state.set_state(OrderStates.entering_dimensions)
+        await upsert_draft_step(state, callback.from_user, "entering_dimensions")
         await callback.message.answer(
             "Введите три размера подарка в сантиметрах — длину, ширину и высоту.\n"
             "💡 Если подарок составной — измерьте все предметы, сложенные вместе.\n\n"
@@ -578,6 +643,7 @@ async def on_dimensions(
         return
 
     await state.set_state(OrderStates.entering_quantity)
+    await upsert_draft_step(state, message.from_user, "entering_quantity")
     await message.answer(
         f"✅ Размеры подарка: {length}×{width}×{height} см\n\n"
         "Сколько подарков упаковать?",
@@ -642,6 +708,7 @@ async def on_quantity_edit_dims(callback: CallbackQuery, state: FSMContext) -> N
     data.pop("dimensions", None)
     await state.set_data(data)
     await state.set_state(OrderStates.entering_dimensions)
+    await upsert_draft_step(state, callback.from_user, "entering_dimensions")
     await callback.message.answer(
         "Введите новые размеры подарка в сантиметрах — длину, ширину и высоту.\n\n"
         "Пример: <code>30 20 15</code>",
@@ -770,6 +837,7 @@ async def _handle_wrap_only(
 
     type_display = get_box_type_display(wrap_type)
     await state.set_state(OrderStates.showing_price)
+    await upsert_draft_step(state, message.from_user, "showing_price")
     await message.answer(
         f"🎀 <b>Упаковка подобрана!</b>\n"
         f"Тип: {type_display} {wrap_service['size']}\n\n"
@@ -801,9 +869,8 @@ async def _handle_box_selection(
     message: Message, state: FSMContext, bot: Bot
 ) -> None:
     """
-    Для коробок: сначала показываем клиенту найденные подходящие коробки
-    до вопросов о получателе/поводе (быстрая обратная связь, что у нас что-то
-    есть). После выбора коробки → дальше стандартные пожелания.
+    Ветка коробок: подбираем подходящие коробки, сохраняем пул в state
+    и показываем первую страницу галереи (10 штук).
     """
     data = await state.get_data()
     dims = data["dimensions"]
@@ -820,10 +887,7 @@ async def _handle_box_selection(
                 gift_l=dims[0], gift_w=dims[1], gift_h=dims[2],
                 quantity=quantity,
             )
-            # Остатки — одним пакетным запросом на всю папку.
             await moysklad_client.attach_stocks(candidates, folder_id=FOLDER_BOXES)
-
-            # Шаг 1: минимальный размер, где есть остатки.
             min_size_group = _narrow_to_min_available_size(candidates, quantity)
 
             if not min_size_group:
@@ -832,87 +896,79 @@ async def _handle_box_selection(
                 return
 
             logger.info(
-                "[boxes] Подобрано %d коробок, минимальная группа %s: %d шт",
+                "[boxes] Подобрано %d коробок, мин. группа %s: %d шт",
                 len(candidates), _box_size_key(min_size_group[0]), len(min_size_group),
             )
-
-            # Шаг 2: качаем картинки сразу ДЛЯ ВСЕЙ min-группы.
-            # В МС поле has_image ненадёжно, а у variant без своей картинки
-            # fallback на parent product делается внутри fetch_image_bytes.
-            # Загружаем верхний лимит — до 2× max_shown, чтобы точно набрать 10
-            # с картинками даже если у половины их нет. Таймаут и partial-
-            # результаты — через _load_images_partial.
-            pool_with_images = min_size_group[: GALLERY_MAX_SHOWN * 2]
-            with_img = await _load_images_partial(pool_with_images)
-            without_img = [p for p in pool_with_images if not p.get("image_bytes")]
-            logger.info(
-                "[boxes] Из пула %d коробок: с картинками %d, без — %d",
-                len(pool_with_images), len(with_img), len(without_img),
-            )
-
-            # Шаг 4: сэмплируем из имеющих картинки.
-            to_show = _sample_for_gallery(
-                with_img, GALLERY_MAX_SHOWN, show_all=False,
-            )
-
-            # Если вообще ничего с картинками — показываем без фото (текст)
-            if not to_show and min_size_group:
-                logger.warning(
-                    "[boxes] Ни у одной из %d коробок нет картинки — "
-                    "показываем текстом",
-                    len(pool_with_images),
-                )
-                to_show = _sample_for_gallery(
-                    min_size_group, GALLERY_MAX_SHOWN, show_all=False,
-                )
-
-            for i, p in enumerate(to_show, 1):
-                logger.info(
-                    "[box-preview] %d. %s | id=%s | img=%s",
-                    i, p.get("display_name") or p["name"], p["id"],
-                    bool(p.get("image_bytes")),
-                )
     except Exception:
         await _remove_wait(wait_msg)
         raise
 
-    await _present_box_gallery(message, state, bot, to_show, full_pool=min_size_group)
+    # Сохраняем весь пул в state — пагинация читает отсюда
+    await state.update_data(
+        box_pool=min_size_group,
+        box_pool_offset=0,
+        box_candidates={},
+    )
     await _remove_wait(wait_msg)
+    await _show_box_page(message, state, bot)
 
 
-async def _present_box_gallery(
-    message: Message, state: FSMContext, bot: Bot,
-    to_show: list[dict], *, full_pool: list[dict] | None = None,
-    show_all: bool = False,
-) -> None:
+async def _show_box_page(message: Message, state: FSMContext, bot: Bot) -> None:
     """
-    Показывает галерею уже пре-сэмплированных коробок (`to_show` — ровно то,
-    что поедет в медиагруппу). `full_pool` — весь набор минимальной группы,
-    нужен для кнопки «Показать все».
+    Загружает и показывает очередную страницу галереи коробок (до 10 штук).
+    Читает box_pool и box_pool_offset из FSM state, обновляет смещение.
     """
-    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
-    # Кандидатов для клика храним те, что на экране
-    await state.update_data(box_candidates=candidates_by_id)
-
     data = await state.get_data()
-    quantity = data["quantity"]
+    pool: list[dict] = data.get("box_pool") or []
+    offset: int = data.get("box_pool_offset") or 0
+    quantity: int = data["quantity"]
 
-    # Кнопка «Показать все» появляется только если в пуле минимальной группы
-    # больше коробок, чем мы сейчас отрисовали.
-    pool = full_pool or to_show
-    has_more = len(pool) > len(to_show) and not show_all
+    page = pool[offset: offset + GALLERY_MAX_SHOWN]
+    if not page:
+        await message.answer("Все варианты коробок уже показаны.")
+        return
 
+    wait_msg = await _send_wait(message, "📦 Загружаю картинки коробок...")
+    async with _keep_typing(bot, message.chat.id):
+        loaded = await _load_images_partial(page)
+
+    # Если картинки не загрузились — показываем текстом
+    to_show = loaded if loaded else page
+    for i, p in enumerate(to_show, 1 + offset):
+        logger.info(
+            "[box-preview] %d. %s | img=%s",
+            i, p.get("display_name") or p["name"], bool(p.get("image_bytes")),
+        )
+
+    new_offset = offset + GALLERY_MAX_SHOWN
+    has_more = new_offset < len(pool)
+
+    # Накапливаем кандидатов по всем страницам
+    existing = data.get("box_candidates") or {}
+    new_cands = {p["id"]: _short_product_summary(p) for p in to_show}
+    await state.update_data(
+        box_pool_offset=new_offset,
+        box_candidates={**existing, **new_cands},
+    )
+
+    logger.info(
+        "[box-gallery] offset=%d..%d / %d, shown=%d, has_more=%s",
+        offset, new_offset, len(pool), len(to_show), has_more,
+    )
+
+    await _remove_wait(wait_msg)
     await show_products_gallery(
         bot=bot, chat_id=message.chat.id, products=to_show,
         title="📦 <b>Подобрали для вас коробки:</b>",
         button_prefix="box_",
         quantity=quantity,
-        max_shown=GALLERY_MAX_SHOWN,
-        show_all_button=has_more,
+        index_offset=offset,
+        show_more_button=has_more,
         show_trust_master=False,
         prompt_text="📦 <b>Выберите дизайн коробки:</b>",
     )
     await state.set_state(OrderStates.choosing_box_design)
+    await upsert_draft_step(state, message.from_user, "choosing_box_design")
 
 
 async def _reject_box(
@@ -930,48 +986,13 @@ async def _reject_box(
 # --- Callbacks для галереи коробок ---
 
 
-@router.callback_query(OrderStates.choosing_box_design, F.data == "box___all__")
-async def on_box_show_all(
+@router.callback_query(OrderStates.choosing_box_design, F.data == "box___more__")
+async def on_box_show_more(
     callback: CallbackQuery, state: FSMContext, bot: Bot,
 ) -> None:
-    """Показать все коробки МИНИМАЛЬНОГО размера (без сужения до 10 случайных)."""
+    """Показать следующие 10 коробок из сохранённого пула."""
     await callback.answer()
-    data = await state.get_data()
-    dims = data["dimensions"]
-    quantity = data["quantity"]
-
-    wait_msg = await _send_wait(callback.message, "📦 Подгружаю все варианты...")
-    try:
-        async with _keep_typing(bot, callback.message.chat.id):
-            candidates = await moysklad_client.find_suitable_boxes(
-                gift_l=dims[0], gift_w=dims[1], gift_h=dims[2],
-                quantity=quantity,
-            )
-            await moysklad_client.attach_stocks(candidates, folder_id=FOLDER_BOXES)
-            min_size_group = _narrow_to_min_available_size(candidates, quantity)
-
-            if not min_size_group:
-                await _remove_wait(wait_msg)
-                await callback.message.answer(
-                    "Других вариантов с нужным количеством в наличии не нашлось."
-                )
-                return
-
-            # Здесь показываем ВСЮ группу минимального размера (до лимита галереи).
-            # Берём с запасом — после фильтрации по успешно загруженным
-            # картинкам останется достаточно.
-            pool = min_size_group[: GALLERY_MAX_SHOWN * 2]
-            loaded = await _load_images_partial(pool)
-            to_show = loaded[:GALLERY_MAX_SHOWN] or min_size_group[:GALLERY_MAX_SHOWN]
-    except Exception:
-        await _remove_wait(wait_msg)
-        raise
-
-    await _present_box_gallery(
-        callback.message, state, bot, to_show,
-        full_pool=min_size_group, show_all=True,
-    )
-    await _remove_wait(wait_msg)
+    await _show_box_page(callback.message, state, bot)
 
 
 @router.callback_query(OrderStates.choosing_box_design, F.data.startswith("box_"))
@@ -979,7 +1000,7 @@ async def on_box_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     """Выбрана конкретная коробка."""
     await callback.answer()
     product_id = callback.data[len("box_"):]
-    if product_id in ("__all__", "__trust__"):
+    if product_id in ("__all__", "__more__", "__trust__"):
         return
 
     data = await state.get_data()
@@ -1003,7 +1024,7 @@ async def on_box_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
     display = chosen.get("display_name") or chosen["name"]
-    await _collapse_buttons(callback, f"📦 Коробка: {display}")
+    await _select_and_confirm(callback, f"📦 Коробка: {display}")
 
     # Если коробка есть на обоих складах — спрашиваем, если нет — выбираем за клиента
     t = stock_info.get("Таганка", 0)
@@ -1012,6 +1033,7 @@ async def on_box_chosen(callback: CallbackQuery, state: FSMContext) -> None:
 
     if both_available:
         await state.set_state(OrderStates.choosing_warehouse)
+        await upsert_draft_step(state, callback.from_user, "choosing_warehouse")
         await callback.message.answer(
             f"✅ Дизайн <b>{display}</b> выбран!\n\n"
             f"Эта коробка доступна в двух пунктах выдачи:\n"
@@ -1124,6 +1146,7 @@ async def _show_box_price(message: Message, state: FSMContext) -> None:
     lines += ["", f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>"]
 
     await state.set_state(OrderStates.showing_price)
+    await upsert_draft_step(state, message.from_user, "showing_price")
     await message.answer(
         "\n".join(lines),
         parse_mode="HTML",
@@ -1156,6 +1179,7 @@ async def on_price_ok(callback: CallbackQuery, state: FSMContext) -> None:
         # Для wrap_only / box_and_wrap сразу спрашиваем получателя,
         # без предварительного вопроса «добавить пожелания?».
         await state.set_state(OrderStates.choosing_recipient)
+        await upsert_draft_step(state, callback.from_user, "choosing_recipient")
         await callback.message.answer(
             "🎁 <b>Для кого подарок?</b>\n"
             "Это поможет мастеру подобрать подходящий дизайн упаковки",
@@ -1167,6 +1191,7 @@ async def on_price_ok(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "price_change_type")
 async def on_price_change_type(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     data = await state.get_data()
     shape = data.get("gift_shape", "regular")
     gift_name = data.get("gift_name", "подарок")
@@ -1180,12 +1205,15 @@ async def on_price_change_type(callback: CallbackQuery, state: FSMContext) -> No
         reply_markup=kb,
     )
     await state.set_state(OrderStates.choosing_packaging_type)
+    await upsert_draft_step(state, callback.from_user, "choosing_packaging_type")
 
 
 @router.callback_query(F.data == "price_retry")
 async def on_price_retry(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     await state.set_state(OrderStates.entering_dimensions)
+    await upsert_draft_step(state, callback.from_user, "entering_dimensions")
     await callback.message.answer(
         "Введите новые размеры подарка (длина, ширина, высота в см).\n\n"
         "Пример: <code>30 20 15</code>",
@@ -1212,6 +1240,7 @@ async def on_recipient(callback: CallbackQuery, state: FSMContext) -> None:
         await _collapse_buttons(callback, f"🎁 Для кого подарок: {display}")
 
     await state.set_state(OrderStates.choosing_occasion)
+    await upsert_draft_step(state, callback.from_user, "choosing_occasion")
     await callback.message.answer(
         "🎉 <b>Какой повод?</b>",
         parse_mode="HTML",
@@ -1289,133 +1318,125 @@ async def on_trust_master_ribbon(callback: CallbackQuery, state: FSMContext) -> 
 async def on_choose_design(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
     await _collapse_buttons(callback, "🎨 Дизайн: выбираю сам")
-    await _show_papers(callback.message, state, bot, show_all=False)
+    await _show_papers(callback.message, state, bot, first_page=True)
 
 
-CATALOG_FETCH_TIMEOUT = 15  # сек на получение списка товаров из МС
+CATALOG_FETCH_TIMEOUT = 60  # сек на получение списка товаров из МС
 
 
 async def _show_papers(
-    message: Message, state: FSMContext, bot: Bot, show_all: bool
+    message: Message, state: FSMContext, bot: Bot, *, first_page: bool = True,
 ) -> None:
+    """
+    Показывает страницу галереи бумаги.
+
+    При first_page=True загружает весь отфильтрованный список из МС,
+    перемешивает и сохраняет как пул в FSM state. При last_page=False читает
+    пул из state (API не вызывается) и показывает следующие GALLERY_MAX_SHOWN.
+    """
     data = await state.get_data()
     recipient = data.get("recipient_gender")
     occasion = data.get("occasion")
     quantity = data["quantity"]
 
-    wait_msg = await _send_wait(message, "🎨 Загружаю доступную бумагу...")
-    filtered: list[dict] = []
+    pool: list[dict] = []
+    offset: int = 0
 
-    try:
-        async with _keep_typing(bot, message.chat.id):
-            papers = await asyncio.wait_for(
-                moysklad_client.get_products_in_folder(FOLDER_PAPER_U),
-                timeout=CATALOG_FETCH_TIMEOUT,
-            )
-    except asyncio.TimeoutError:
-        logger.warning("Загрузка списка бумаги: таймаут %ds", CATALOG_FETCH_TIMEOUT)
-        await _remove_wait(wait_msg)
-        await message.answer(
-            "⚠️ Каталог бумаги долго отвечает. Мастер подберёт дизайн 🎨"
-        )
-        await state.update_data(
-            paper_product=None, ribbon_product=None,
-            paper_trust_master=True, ribbon_trust_master=True,
-        )
-        await _show_summary(message, state)
-        return
-
-    filtered = papers
-    if not show_all and (recipient or occasion):
-        _log_paper_filter_diagnostics(papers, recipient, occasion)
-
-        # Каскад: (пол И повод) → пол → все. Ищем по максимально
-        # конкретному критерию, смягчаем только если пусто.
-        both = [
-            p for p in papers
-            if _matches_gender(p, recipient) and _matches_occasion(p, occasion)
-        ]
-        if both:
-            filtered = both
-            logger.info(
-                "[paper-filter] tier=both: %d бумаг", len(both),
-            )
-        else:
-            gender_only = [p for p in papers if _matches_gender(p, recipient)]
-            if gender_only:
-                filtered = gender_only
-                logger.info(
-                    "[paper-filter] tier=gender-only: %d бумаг "
-                    "(комбо пол+повод не дало результатов)",
-                    len(gender_only),
+    if first_page:
+        wait_msg = await _send_wait(message, "🎨 Загружаю доступную бумагу...")
+        try:
+            async with _keep_typing(bot, message.chat.id):
+                papers = await asyncio.wait_for(
+                    moysklad_client.get_products_in_folder(FOLDER_PAPER_U),
+                    timeout=CATALOG_FETCH_TIMEOUT,
                 )
-            else:
-                filtered = papers
-                logger.info(
-                    "[paper-filter] tier=all: %d бумаг "
-                    "(ни комбо, ни пол не дали результатов)",
-                    len(papers),
-                )
+        except asyncio.TimeoutError:
+            logger.warning("Загрузка списка бумаги: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+            await _remove_wait(wait_msg)
+            await message.answer("⚠️ Каталог бумаги долго отвечает. Мастер подберёт дизайн 🎨")
+            await state.update_data(
+                paper_product=None, ribbon_product=None,
+                paper_trust_master=True, ribbon_trust_master=True,
+            )
+            await _show_summary(message, state)
+            return
 
-    # С запасом — отсеем тех, у кого картинка не загрузилась.
-    sampled = _sample_for_gallery(
-        filtered, GALLERY_MAX_SHOWN * 2, show_all=show_all,
-    )
-    if not sampled:
+        filtered = _filter_papers_cascade(papers, recipient, occasion)
+        random.shuffle(filtered)
+
+        await state.update_data(paper_pool=filtered, paper_pool_offset=0, paper_candidates={})
+        pool = filtered
+        offset = 0
+    else:
+        wait_msg = await _send_wait(message, "🎨 Загружаю ещё варианты бумаги...")
+        pool = data.get("paper_pool") or []
+        offset = data.get("paper_pool_offset") or 0
+
+    if not pool:
         await _remove_wait(wait_msg)
         await message.answer(
             "Пока не удалось получить список бумаги из каталога. "
             "Мастер подберёт дизайн самостоятельно 🎨"
         )
-        await state.update_data(
-            paper_product=None, paper_trust_master=True,
-        )
+        await state.update_data(paper_product=None, paper_trust_master=True)
         await _show_summary(message, state)
+        return
+
+    page = pool[offset: offset + GALLERY_MAX_SHOWN]
+    if not page:
+        await _remove_wait(wait_msg)
+        await message.answer("Все варианты бумаги уже показаны.")
         return
 
     async with _keep_typing(bot, message.chat.id):
-        loaded = await _load_images_partial(sampled)
+        loaded = await _load_images_partial(page)
 
-    if not loaded:
-        await _remove_wait(wait_msg)
-        await message.answer(
-            "⚠️ Картинки бумаги не подгрузились. Мастер подберёт дизайн 🎨"
-        )
-        await state.update_data(
-            paper_product=None, paper_trust_master=True,
-        )
-        await _show_summary(message, state)
-        return
+    loaded_ids = {p["id"] for p in loaded}
+    text_only = [p for p in page if p["id"] not in loaded_ids]
+    to_show = loaded + text_only
 
-    to_show = loaded[:GALLERY_MAX_SHOWN]
+    new_offset = offset + GALLERY_MAX_SHOWN
+    has_more = new_offset < len(pool)
 
-    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
-    await state.update_data(paper_candidates=candidates_by_id)
+    # Накапливаем кандидатов по всем страницам — кнопки любого сообщения кликабельны
+    data = await state.get_data()
+    existing = data.get("paper_candidates") or {}
+    new_cands = {p["id"]: _short_product_summary(p) for p in to_show}
+    await state.update_data(
+        paper_pool_offset=new_offset,
+        paper_candidates={**existing, **new_cands},
+    )
 
+    logger.info(
+        "[paper-gallery] offset=%d..%d / %d, shown=%d, has_more=%s, names=%s",
+        offset, new_offset, len(pool), len(to_show), has_more,
+        [p.get("name", "?")[:30] for p in to_show],
+    )
     await show_products_gallery(
         bot=bot, chat_id=message.chat.id, products=to_show,
         title="📄 <b>Доступная бумага:</b>",
         button_prefix="paper_",
         quantity=quantity,
-        max_shown=GALLERY_MAX_SHOWN,
-        show_all_button=not show_all and len(filtered) > GALLERY_MAX_SHOWN,
+        index_offset=offset,
+        show_more_button=has_more,
         show_trust_master=True,
         show_price=False,
         prompt_text="📄 <b>Выберите бумагу:</b>",
     )
     await _remove_wait(wait_msg)
+    await upsert_draft_step(state, message.from_user, "choosing_paper")
 
 
-@router.callback_query(OrderStates.choosing_paper, F.data == "paper___all__")
-async def on_paper_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+@router.callback_query(OrderStates.choosing_paper, F.data == "paper___more__")
+async def on_paper_show_more(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
-    await _show_papers(callback.message, state, bot, show_all=True)
+    await _show_papers(callback.message, state, bot, first_page=False)
 
 
 @router.callback_query(OrderStates.choosing_paper, F.data == "paper___trust__")
 async def on_paper_trust(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await _collapse_buttons(callback, "🎨 Бумага: доверяю мастеру")
+    await _select_and_confirm(callback, "🎨 Бумага: доверяю мастеру")
     await state.update_data(paper_product=None, paper_trust_master=True)
     await state.set_state(OrderStates.choosing_ribbon)
     await _show_ribbons(callback.message, state, callback.bot)
@@ -1425,7 +1446,7 @@ async def on_paper_trust(callback: CallbackQuery, state: FSMContext) -> None:
 async def on_paper_chosen(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
     paper_id = callback.data[len("paper_"):]
-    if paper_id in ("__all__", "__trust__"):
+    if paper_id in ("__all__", "__more__", "__trust__"):
         return
 
     data = await state.get_data()
@@ -1437,41 +1458,55 @@ async def on_paper_chosen(callback: CallbackQuery, state: FSMContext, bot: Bot) 
 
     await state.update_data(paper_product=chosen)
     paper_display = chosen.get("display_name") or chosen["name"]
-    await _collapse_buttons(callback, f"📄 Бумага: {paper_display}")
+    await _select_and_confirm(callback, f"📄 Бумага: {paper_display}")
     await state.set_state(OrderStates.choosing_ribbon)
     await _show_ribbons(callback.message, state, bot)
 
 
 async def _show_ribbons(
-    message: Message, state: FSMContext, bot: Bot, *, show_all: bool = False,
+    message: Message, state: FSMContext, bot: Bot, *, first_page: bool = True,
 ) -> None:
+    """
+    Показывает страницу галереи лент.
+
+    При first_page=True загружает полный список лент из МС, перемешивает
+    и сохраняет как пул. При first_page=False читает пул из state.
+    """
     data = await state.get_data()
     quantity = data["quantity"]
 
-    wait_msg = await _send_wait(message, "🎀 Загружаю список лент...")
-    ribbons: list[dict] = []
-    try:
-        async with _keep_typing(bot, message.chat.id):
-            ribbons = await asyncio.wait_for(
-                moysklad_client.get_products_in_folder_tree(FOLDER_RIBBONS_SALE),
-                timeout=CATALOG_FETCH_TIMEOUT,
-            )
-    except asyncio.TimeoutError:
-        logger.warning("Загрузка списка лент: таймаут %ds", CATALOG_FETCH_TIMEOUT)
-        await _remove_wait(wait_msg)
-        await state.update_data(ribbon_product=None, ribbon_trust_master=True)
-        await message.answer(
-            "⚠️ Каталог лент долго отвечает. Мастер подберёт ленту самостоятельно 🎀"
-        )
-        await _show_summary(message, state)
-        return
+    pool: list[dict] = []
+    offset: int = 0
 
-    # Сэмплируем чуть с запасом — если у части лент нет картинок в МС,
-    # после фильтрации останется хотя бы GALLERY_MAX_SHOWN.
-    sampled = _sample_for_gallery(
-        ribbons, GALLERY_MAX_SHOWN * 2, show_all=show_all,
-    )
-    if not sampled:
+    if first_page:
+        wait_msg = await _send_wait(message, "🎀 Загружаю список лент...")
+        ribbons: list[dict] = []
+        try:
+            async with _keep_typing(bot, message.chat.id):
+                ribbons = await asyncio.wait_for(
+                    moysklad_client.get_products_in_folder_tree(FOLDER_RIBBONS_SALE),
+                    timeout=CATALOG_FETCH_TIMEOUT,
+                )
+        except asyncio.TimeoutError:
+            logger.warning("Загрузка списка лент: таймаут %ds", CATALOG_FETCH_TIMEOUT)
+            await _remove_wait(wait_msg)
+            await state.update_data(ribbon_product=None, ribbon_trust_master=True)
+            await message.answer(
+                "⚠️ Каталог лент долго отвечает. Мастер подберёт ленту самостоятельно 🎀"
+            )
+            await _show_summary(message, state)
+            return
+
+        random.shuffle(ribbons)
+        await state.update_data(ribbon_pool=ribbons, ribbon_pool_offset=0, ribbon_candidates={})
+        pool = ribbons
+        offset = 0
+    else:
+        wait_msg = await _send_wait(message, "🎀 Загружаю ещё варианты лент...")
+        pool = data.get("ribbon_pool") or []
+        offset = data.get("ribbon_pool_offset") or 0
+
+    if not pool:
         await _remove_wait(wait_msg)
         await state.update_data(ribbon_product=None, ribbon_trust_master=True)
         await message.answer(
@@ -1481,50 +1516,56 @@ async def _show_ribbons(
         await _show_summary(message, state)
         return
 
-    async with _keep_typing(bot, message.chat.id):
-        loaded = await _load_images_partial(sampled)
-
-    if not loaded:
+    page = pool[offset: offset + GALLERY_MAX_SHOWN]
+    if not page:
         await _remove_wait(wait_msg)
-        await state.update_data(ribbon_product=None, ribbon_trust_master=True)
-        await message.answer(
-            "⚠️ Картинки лент не подгрузились. Мастер подберёт ленту самостоятельно 🎀"
-        )
-        await _show_summary(message, state)
+        await message.answer("Все варианты лент уже показаны.")
         return
 
-    to_show = loaded[:GALLERY_MAX_SHOWN]
+    async with _keep_typing(bot, message.chat.id):
+        loaded = await _load_images_partial(page)
 
-    # Снапшот кандидатов ПОСЛЕ загрузки — иначе в state попадут None-байты,
-    # и саммари потом не сможет показать фото выбранной ленты.
-    candidates_by_id = {p["id"]: _short_product_summary(p) for p in to_show}
-    await state.update_data(ribbon_candidates=candidates_by_id)
+    loaded_ids = {p["id"] for p in loaded}
+    text_only = [p for p in page if p["id"] not in loaded_ids]
+    to_show = loaded + text_only
+
+    new_offset = offset + GALLERY_MAX_SHOWN
+    has_more = new_offset < len(pool)
+
+    # Накапливаем кандидатов по всем страницам — кнопки любого сообщения кликабельны
+    data = await state.get_data()
+    existing = data.get("ribbon_candidates") or {}
+    new_cands = {p["id"]: _short_product_summary(p) for p in to_show}
+    await state.update_data(
+        ribbon_pool_offset=new_offset,
+        ribbon_candidates={**existing, **new_cands},
+    )
 
     await _remove_wait(wait_msg)
-
     await show_products_gallery(
         bot=bot, chat_id=message.chat.id, products=to_show,
         title="🎀 <b>Доступные ленты:</b>",
         button_prefix="ribbon_",
         quantity=quantity,
-        max_shown=GALLERY_MAX_SHOWN,
-        show_all_button=not show_all and len(ribbons) > GALLERY_MAX_SHOWN,
+        index_offset=offset,
+        show_more_button=has_more,
         show_trust_master=True,
         show_price=False,
         prompt_text="🎀 <b>Выберите ленту:</b>",
     )
+    await upsert_draft_step(state, message.from_user, "choosing_ribbon")
 
 
-@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___all__")
-async def on_ribbon_show_all(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+@router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___more__")
+async def on_ribbon_show_more(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await callback.answer()
-    await _show_ribbons(callback.message, state, bot, show_all=True)
+    await _show_ribbons(callback.message, state, bot, first_page=False)
 
 
 @router.callback_query(OrderStates.choosing_ribbon, F.data == "ribbon___trust__")
 async def on_ribbon_trust(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await _collapse_buttons(callback, "🎀 Лента: доверяю мастеру")
+    await _select_and_confirm(callback, "🎀 Лента: доверяю мастеру")
     await state.update_data(ribbon_product=None, ribbon_trust_master=True)
     await _show_summary(callback.message, state)
 
@@ -1533,7 +1574,7 @@ async def on_ribbon_trust(callback: CallbackQuery, state: FSMContext) -> None:
 async def on_ribbon_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     ribbon_id = callback.data[len("ribbon_"):]
-    if ribbon_id in ("__all__", "__trust__"):
+    if ribbon_id in ("__all__", "__more__", "__trust__"):
         return
 
     data = await state.get_data()
@@ -1545,7 +1586,7 @@ async def on_ribbon_chosen(callback: CallbackQuery, state: FSMContext) -> None:
 
     await state.update_data(ribbon_product=chosen)
     ribbon_display = chosen.get("display_name") or chosen["name"]
-    await _collapse_buttons(callback, f"🎀 Лента: {ribbon_display}")
+    await _select_and_confirm(callback, f"🎀 Лента: {ribbon_display}")
     await _show_summary(callback.message, state)
 
 
@@ -1733,6 +1774,7 @@ async def _show_summary(message: Message, state: FSMContext) -> None:
     lines.append("\n<b>Всё верно?</b>")
 
     await state.set_state(OrderStates.confirming_order)
+    await upsert_draft_step(state, message.from_user, "confirming_order")
     await message.answer(
         "\n".join(lines),
         parse_mode="HTML",
@@ -1750,6 +1792,7 @@ async def on_confirm_yes(
     callback: CallbackQuery, state: FSMContext, bot: Bot, session: AsyncSession
 ) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     data = await state.get_data()
     dims = data.get("dimensions", (0, 0, 0))
     option = data.get("packaging_option", "wrap_only")
@@ -1760,30 +1803,46 @@ async def on_confirm_yes(
     paper_product = data.get("paper_product") or {}
     ribbon_product = data.get("ribbon_product") or {}
 
-    order = Order(
-        telegram_user_id=callback.from_user.id,
-        telegram_username=callback.from_user.username,
-        status=OrderStatus.CONFIRMED,
-        packaging_type=pkg_type,
-        gift_name=data.get("gift_name"),
-        gift_shape=data.get("gift_shape"),
-        packaging_option=option,
-        gift_length_cm=dims[0], gift_width_cm=dims[1], gift_height_cm=dims[2],
-        quantity=data.get("quantity"),
-        selected_box_code=box_product.get("uid"),
-        selected_box_name=box_product.get("name"),
-        box_design=box_product.get("name"),
-        warehouse=data.get("warehouse"),
-        price_retail=data.get("box_base_price") or data.get("wrap_base_price"),
-        price_from_30=None,
-        price_from_100=None,
-        recipient_gender=data.get("recipient_gender"),
-        occasion=data.get("occasion"),
-        extra_notes=None,
-        selected_ribbon=ribbon_product.get("uid"),
-        selected_paper=paper_product.get("uid"),
-    )
-    session.add(order)
+    # Если у клиента уже есть черновик (создан upsert_draft_step) — обновляем
+    # его, чтобы не плодить дубли. Иначе (старая сессия, до фичи трекинга) —
+    # создаём новый Order.
+    draft_id_str = data.get("draft_order_id")
+    order: Order
+    if draft_id_str:
+        result = await session.execute(
+            select(Order).where(Order.id == uuid.UUID(draft_id_str))
+        )
+        order = result.scalar_one_or_none()
+    else:
+        order = None
+
+    if order is None:
+        order = Order(
+            telegram_user_id=callback.from_user.id,
+            telegram_username=callback.from_user.username,
+        )
+        session.add(order)
+
+    order.status = OrderStatus.CONFIRMED
+    order.packaging_type = pkg_type
+    order.gift_name = data.get("gift_name")
+    order.gift_shape = data.get("gift_shape")
+    order.packaging_option = option
+    order.gift_length_cm = dims[0]
+    order.gift_width_cm = dims[1]
+    order.gift_height_cm = dims[2]
+    order.quantity = data.get("quantity")
+    order.selected_box_code = box_product.get("uid")
+    order.selected_box_name = box_product.get("name")
+    order.box_design = box_product.get("name")
+    order.warehouse = data.get("warehouse")
+    order.price_retail = data.get("box_base_price") or data.get("wrap_base_price")
+    order.recipient_gender = data.get("recipient_gender")
+    order.occasion = data.get("occasion")
+    order.selected_ribbon = ribbon_product.get("uid")
+    order.selected_paper = paper_product.get("uid")
+    # Подтвердил заказ — отменяем будущие уведомления об отвале.
+    order.notified_abandoned = True
     await session.commit()
 
     await callback.message.answer(
@@ -1803,7 +1862,9 @@ async def on_confirm_yes(
 @router.callback_query(OrderStates.confirming_order, F.data == "confirm_edit")
 async def on_confirm_edit(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     await state.set_state(OrderStates.entering_dimensions)
+    await upsert_draft_step(state, callback.from_user, "entering_dimensions")
     await callback.message.answer(
         "Введите новые размеры подарка (длина, ширина, высота в см).\n\n"
         "Пример: <code>30 20 15</code>",
@@ -1814,8 +1875,14 @@ async def on_confirm_edit(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(OrderStates.confirming_order, F.data == "confirm_restart")
 async def on_confirm_restart(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await _hide_buttons(callback)
     await state.clear()
     await state.set_state(OrderStates.entering_gift_name)
+    await state.update_data(
+        telegram_user_id=callback.from_user.id,
+        telegram_username=callback.from_user.username,
+    )
+    await upsert_draft_step(state, callback.from_user, "entering_gift_name")
     await callback.message.answer(
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
@@ -1834,9 +1901,8 @@ async def _notify_operator_order(
     # реальный клиент, а не кто-то из callback-ов (оператор, бот).
     client_user_id = data.get("telegram_user_id") or user.id
     client_username = data.get("telegram_username") or user.username
-    username = (
-        f"@{client_username}" if client_username else f"ID: {client_user_id}"
-    )
+    username = f"@{client_username}" if client_username else f"ID: {client_user_id}"
+
     quantity = data.get("quantity", 1)
     total_price = data.get("total_price", 0)
     option = data.get("packaging_option", "")
@@ -1850,71 +1916,92 @@ async def _notify_operator_order(
         "any": "Любой",
     }.get(warehouse, "—")
 
-    lines = [
-        f"🔔 <b>НОВЫЙ ЗАКАЗ</b> #{str(order_id)[:8]}",
-        f"👤 Клиент: {username} (ID: {client_user_id})",
-    ]
+    gift_dims = data.get("dimensions")
+    dims_str = (
+        f"{gift_dims[0]}×{gift_dims[1]}×{gift_dims[2]} см"
+        if gift_dims else "—"
+    )
+
+    # 1. Номер заказа
+    lines = [f"🔔 <b>НОВЫЙ ЗАКАЗ #{str(order_id)[:8]}</b>", ""]
+
+    # 2. Клиент
+    lines.append(f"👤 <b>Клиент:</b> {username} (ID: {client_user_id})")
+
+    # 3. Подарок (+ оригинальный запрос клиента)
+    lines.append(f"🎁 <b>Подарок:</b> {data.get('gift_name', '—')}")
     raw_input = data.get("raw_input")
     if raw_input:
-        lines.append(f"💬 Запрос клиента: {raw_input}")
-    lines.extend([
-        f"🎁 Подарок: {data.get('gift_name', '—')}",
-    ])
-    gift_dims = data.get("dimensions")
-    if gift_dims:
-        lines.append(
-            f"📏 Размеры подарка: {gift_dims[0]}×{gift_dims[1]}×{gift_dims[2]} см"
-        )
-    lines.append(f"📦 Упаковка: {option_display}")
+        lines.append(f"   💬 Запрос: {raw_input}")
 
+    # 4. Количество
+    lines.append(f"🔢 <b>Количество:</b> {quantity} шт")
+
+    # 5. Размеры подарка
+    lines.append(f"📏 <b>Размеры подарка:</b> {dims_str}")
+
+    # 6. Получатель
+    recipient = data.get("recipient_display")
+    lines.append(f"🧑 <b>Получатель:</b> {recipient if recipient else '—'}")
+
+    # 7. Повод
+    occasion = data.get("occasion_display")
+    lines.append(f"🎉 <b>Повод:</b> {occasion if occasion else '—'}")
+
+    lines.append("")
+
+    # 8. Конфигурация упаковки
+    lines.append(f"📦 <b>Конфигурация:</b> {option_display}")
+
+    # 9. Дизайны + цены
     bp = data.get("box_product") or {}
+    ws = data.get("wrap_service")
+    pp = data.get("paper_product")
+    rp = data.get("ribbon_product")
+
     if option in ("box_only", "box_and_wrap") and bp:
         bd = bp.get("dimensions") or {}
-        dims_str = f"{bd['length']}×{bd['width']}×{bd['height']}" if bd else "—"
+        box_dims = f"{bd['length']}×{bd['width']}×{bd['height']}" if bd else "—"
         lines.append(
-            f"  📦 Коробка {bp.get('display_name') or bp.get('name', '—')} {dims_str}: "
-            f"{format_price(data.get('box_unit_price', 0))} ₽/шт "
-            f"[{_format_product_id(bp)}]"
+            f"   📦 Коробка: {bp.get('display_name') or bp.get('name', '—')} {box_dims}"
+            f" — {format_price(data.get('box_unit_price', 0))} ₽/шт"
+            f" [{_format_product_id(bp)}]"
         )
 
-    ws = data.get("wrap_service")
     if option in ("wrap_only", "box_and_wrap") and ws:
         lines.append(
-            f"  🎀 Упаковка {get_box_type_display(ws['wrap_type'])} {ws['size']}: "
-            f"{format_price(data.get('wrap_unit_price', 0))} ₽/шт "
-            f"[{_format_product_id(ws)}]"
+            f"   🎁 Бумага+лента: {get_box_type_display(ws['wrap_type'])} {ws['size']}"
+            f" — {format_price(data.get('wrap_unit_price', 0))} ₽/шт"
+            f" [{_format_product_id(ws)}]"
         )
 
-    if option in ("box_only", "box_and_wrap"):
-        lines.append(f"📍 Пункт выдачи: {wh_display}")
-
-    lines.extend([
-        f"🔢 Количество: {quantity} шт",
-        f"💰 Сумма: {format_price(total_price)} ₽",
-    ])
-
     if option != "box_only":
-        if data.get("recipient_display"):
-            lines.append(f"👤 Получатель: {data['recipient_display']}")
-        if data.get("occasion_display"):
-            lines.append(f"🎉 Повод: {data['occasion_display']}")
-        pp = data.get("paper_product")
         if pp:
             lines.append(
-                f"📄 Бумага: {pp.get('display_name') or pp['name']} "
-                f"[{_format_product_id(pp)}]"
+                f"   📄 Бумага: {pp.get('display_name') or pp['name']}"
+                f" [{_format_product_id(pp)}]"
             )
-        elif data.get("paper_trust_master"):
-            lines.append("📄 Бумага: на усмотрение мастера (клиент не выбирал)")
-        rp = data.get("ribbon_product")
+        else:
+            lines.append("   📄 Бумага: на усмотрение мастера")
+
         if rp:
             lines.append(
-                f"🎀 Лента: {rp.get('display_name') or rp['name']} "
-                f"[{_format_product_id(rp)}]"
+                f"   🎀 Лента: {rp.get('display_name') or rp['name']}"
+                f" [{_format_product_id(rp)}]"
             )
-        elif data.get("ribbon_trust_master"):
-            lines.append("🎀 Лента: на усмотрение мастера (клиент не выбирал)")
+        else:
+            lines.append("   🎀 Лента: на усмотрение мастера")
 
+    lines.append("")
+
+    # 10. Итоговая стоимость
+    lines.append(f"💰 <b>Итого:</b> {format_price(total_price)} ₽")
+
+    # 11. Пункт выдачи
+    if option in ("box_only", "box_and_wrap"):
+        lines.append(f"📍 <b>Пункт выдачи:</b> {wh_display}")
+
+    # 12. Время
     lines.append(f"🕐 {now} МСК")
 
     try:
@@ -1955,6 +2042,11 @@ async def _notify_operator_custom(
 async def on_start_order_from_chat(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await state.set_state(OrderStates.entering_gift_name)
+    await state.update_data(
+        telegram_user_id=callback.from_user.id,
+        telegram_username=callback.from_user.username,
+    )
+    await upsert_draft_step(state, callback.from_user, "entering_gift_name")
     await callback.message.answer(
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'

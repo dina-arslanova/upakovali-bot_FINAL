@@ -29,11 +29,12 @@ logger = logging.getLogger(__name__)
 # --- Общие константы ---
 
 BASE_URL = "https://api.moysklad.ru/api/remap/1.2"
-API_TIMEOUT = 20
+API_TIMEOUT = 30
 STOCK_UNKNOWN = -1
 PRICE_UNKNOWN = 0.0
-CACHE_TTL = 300  # 5 минут — списки товаров/папок
-SERVICES_CACHE_TTL = 60  # 1 минута — услуги упаковки меняют цену чаще
+CACHE_TTL = 1800          # 30 минут — списки товаров/папок (ассортимент меняется редко)
+SERVICES_CACHE_TTL = 60   # 1 минута — услуги упаковки меняют цену чаще
+STOCK_CACHE_TTL = 60      # 1 минута — остатки; баланс между свежестью и скоростью
 MAX_CONCURRENT_REQUESTS = 3
 
 # «Цена продажи» — externalCode priceType. Другие (Озон, WB, опт) игнорируем.
@@ -48,8 +49,7 @@ FOLDER_PAPER_U = "b2af4aa2-b482-11ed-0a80-0db30037a561"      # Бумага U (2
 # подпапками через get_products_in_folder_tree.
 FOLDER_RIBBONS_SALE = "fe34441d-4c33-11f0-0a80-0259000c9bfb"
 FOLDER_WRAP_DIZ = "c6bec9f1-7ff3-11ed-0a80-02790001baea"     # Диз Упаковка (услуги)
-# NB: `c5a34281-7ff3-11ed-0a80-02790001ba47` — это папка «Упаковка» (Услуги/Упаковка),
-# её не используем: цены там другие. «Диз Упаковка» (Услуги/Диз Упаковка) — актуальная.
+FOLDER_WRAP_ALT = "c5a34281-7ff3-11ed-0a80-02790001ba47"     # Упаковка (fallback)
 
 # kind для clean_product_name (влияет только на отображение)
 FOLDER_KIND = {
@@ -171,15 +171,32 @@ class MoyskladClient:
             "Accept-Encoding": "gzip",
         }
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
-        # Семафор для скачивания картинок. 10 было слишком много (МС/cloud
-        # на burst отвечали 429 и рвали соединения), 3 было слишком медленно
-        # — 10 лент по ~2 МБ через downloadHref качались ~10 сек и часто
-        # не успевали в таймаут галереи. 5 — сбалансированный вариант.
-        self._image_semaphore = asyncio.Semaphore(5)
+        # Семафор для скачивания байт картинок (CDN/cloud). 8 позволяет быстро
+        # загружать галерею из 10 картинок без очереди.
+        self._image_semaphore = asyncio.Semaphore(8)
+        # Отдельный семафор для запросов метаданных картинок (/images endpoint).
+        self._image_meta_semaphore = asyncio.Semaphore(8)
+        # Переиспользуемые HTTP-клиенты — один общий TLS-пул на весь процесс.
+        # Создавать новый AsyncClient на каждый запрос = TLS handshake ~1-2 с
+        # × 10 картинок = 10-20 с лишней задержки.
+        _img_limits = httpx.Limits(max_connections=20, max_keepalive_connections=20)
+        # Основной клиент: Bearer + follow_redirects=True.
+        # Используется для downloadHref (следует редиректу на CDN),
+        # miniature и /images-метаданных.
+        self._img_client_auth = httpx.AsyncClient(
+            headers=self._headers, follow_redirects=True,
+            timeout=30, limits=_img_limits,
+        )
+        # Без авторизации: для tiny (публичный CDN).
+        self._img_client_noauth = httpx.AsyncClient(
+            follow_redirects=True, timeout=30, limits=_img_limits,
+        )
 
         # Кеши с TTL
         self._cache_products: dict[str, tuple[list[dict], float]] = {}   # folder_id → ([prod], ts)
         self._cache_wrap_services: tuple[list[dict], float] | None = None
+        # Кеш остатков: folder_id → ({item_id: {...}}, ts). TTL = STOCK_CACHE_TTL.
+        self._cache_stock: dict[str, tuple[dict[str, dict], float]] = {}
         # Кеш картинок: product_id → (url|None, ts)
         self._cache_image: dict[str, tuple[str | None, float]] = {}
         # Кеш байт картинок: product_id → (bytes|None, ts).
@@ -188,6 +205,23 @@ class MoyskladClient:
         self._cache_image_bytes: dict[str, tuple[bytes | None, float]] = {}
 
     # -------------------- HTTP --------------------
+
+    async def _http_get_images(self, url: str) -> dict:
+        """GET для /images-эндпоинтов МС через общий пул и семафор (лимит 8)."""
+        async with self._image_meta_semaphore:
+            try:
+                r = await self._img_client_auth.get(url)
+                r.raise_for_status()
+                return r.json()
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    "[МойСклад] HTTP %s на %s: %s",
+                    e.response.status_code, url, e.response.text[:300],
+                )
+                return {"_error": str(e.response.status_code)}
+            except Exception as e:  # noqa: BLE001
+                logger.error("[МойСклад] %s на %s", e, url)
+                return {"_error": str(e)}
 
     async def _http_get(self, url: str) -> dict:
         """
@@ -227,21 +261,27 @@ class MoyskladClient:
                 logger.error("[МойСклад] download err %s on %s", e, url)
                 return None
 
-    async def _paginate_assortment(self, folder_id: str) -> list[dict]:
+    async def _paginate_assortment(
+        self, folder_id: str, *, expand_images: bool = False
+    ) -> list[dict]:
         """
         Тянет ВСЁ содержимое папки через
           /entity/assortment?filter=productFolder=<href>&limit=100&offset=N
         Возвращает сырые rows (product/variant/service).
+
+        expand_images=True добавляет &expand=images — тогда URL картинок
+        приходят прямо в ответе, без дополнительных запросов /images.
         """
         folder_href = f"{BASE_URL}/entity/productfolder/{folder_id}"
         collected: list[dict] = []
         offset = 0
-        page = 100
+        page = 1000  # МС поддерживает до 1000; один запрос = вся папка без постраничных зависаний
+        expand = "&expand=images" if expand_images else ""
         while True:
             url = (
                 f"{BASE_URL}/entity/assortment"
                 f"?filter=productFolder={folder_href}"
-                f"&limit={page}&offset={offset}"
+                f"&limit={page}&offset={offset}{expand}"
             )
             resp = await self._http_get(url)
             if resp.get("_error"):
@@ -281,7 +321,8 @@ class MoyskladClient:
         цена реально приходит от API, без догадок.
         """
         self._cache_wrap_services = None
-        self._cache_products.pop(FOLDER_WRAP_DIZ, None)
+        self._cache_products.pop(f"{FOLDER_WRAP_DIZ}:noexp", None)
+        self._cache_products.pop(f"{FOLDER_WRAP_ALT}:noexp", None)
         services = await self.get_wrap_services()
 
         lines = ["📊 <b>Услуги упаковки (данные из МС):</b>"]
@@ -323,9 +364,12 @@ class MoyskladClient:
         """
         meta = raw.get("meta") or {}
         item_type = meta.get("type") or "product"  # product|variant|service
-        images_meta = (raw.get("images") or {}).get("meta") or {}
+        images_block = raw.get("images") or {}
+        images_meta = images_block.get("meta") or {}
         images_href = images_meta.get("href")
         images_count = images_meta.get("size", 0) or 0
+        # Если запрос был с expand=images — rows уже в ответе, без доп. запроса.
+        images_rows = images_block.get("rows") or []
 
         name = raw.get("name") or ""
         dims = parse_dims_from_name(name)
@@ -369,6 +413,7 @@ class MoyskladClient:
             "parent_product_href": parent_product_href,
             "price": self._extract_sale_price(raw),
             "images_href": images_href,
+            "images_rows": images_rows,
             "has_image": images_count > 0,
             "variants_count": raw.get("variantsCount", 0) or 0,
             "attributes": self._extract_attributes(raw),
@@ -381,18 +426,21 @@ class MoyskladClient:
 
     # -------------------- Папки: получение и кеш --------------------
 
-    async def get_products_in_folder(self, folder_id: str) -> list[dict]:
+    async def get_products_in_folder(
+        self, folder_id: str, *, expand_images: bool = False
+    ) -> list[dict]:
         """
         Нормализованный список всех записей (product|variant|service) в папке.
-        Кеш 5 минут.
+        Кеш 5 минут. expand_images=True запрашивает URL картинок inline.
         """
-        cached = self._cache_products.get(folder_id)
+        cache_key = f"{folder_id}:{'exp' if expand_images else 'noexp'}"
+        cached = self._cache_products.get(cache_key)
         if cached and time.time() - cached[1] < CACHE_TTL:
             return cached[0]
-        raw_rows = await self._paginate_assortment(folder_id)
+        raw_rows = await self._paginate_assortment(folder_id, expand_images=expand_images)
         kind = FOLDER_KIND.get(folder_id)
         items = [self._normalize_item(r, kind=kind) for r in raw_rows]
-        self._cache_products[folder_id] = (items, time.time())
+        self._cache_products[cache_key] = (items, time.time())
         return items
 
     async def list_subfolders(self, parent_folder_id: str) -> list[str]:
@@ -413,6 +461,7 @@ class MoyskladClient:
 
     async def get_products_in_folder_tree(
         self, root_folder_id: str, *, inherit_kind: bool = True,
+        expand_images: bool = False,
     ) -> list[dict]:
         """
         Получает товары из папки и всех её непосредственных подпапок.
@@ -424,7 +473,7 @@ class MoyskladClient:
         inherit_kind: kind подпапок возьмём от root_folder_id. Для папок без
         явного kind в FOLDER_KIND подпапки без kind (display_name = name).
         """
-        items = await self.get_products_in_folder(root_folder_id)
+        items = await self.get_products_in_folder(root_folder_id, expand_images=expand_images)
         sub_ids = await self.list_subfolders(root_folder_id)
         if not sub_ids:
             return items
@@ -434,7 +483,7 @@ class MoyskladClient:
         async def _sub(fid: str) -> list[dict]:
             if inherit_kind and parent_kind and fid not in FOLDER_KIND:
                 FOLDER_KIND[fid] = parent_kind
-            return await self.get_products_in_folder(fid)
+            return await self.get_products_in_folder(fid, expand_images=expand_images)
 
         sub_items_lists = await asyncio.gather(*(_sub(f) for f in sub_ids))
         for sub_items in sub_items_lists:
@@ -447,11 +496,13 @@ class MoyskladClient:
 
     async def get_wrap_services(self) -> list[dict]:
         """
-        Услуги упаковки из папки «Диз Упаковка».
-        Дополнительно помечаем wrap_type (flat|cube) и size.
+        Услуги упаковки (flat/cube). Три уровня поиска:
+        1. Папка FOLDER_WRAP_DIZ («Диз Упаковка»)
+        2. Папка FOLDER_WRAP_ALT («Упаковка») — fallback если первая пустая
+        3. Все услуги через /entity/service — последний fallback
 
-        Цена берётся из salePrices «Цена продажи» (см. _extract_sale_price).
-        Кеш — 60 сек, чтобы правки прайса в МС подхватывались быстро.
+        Цена берётся из salePrices «Цена продажи».
+        Кеш — 60 сек.
         """
         if (
             self._cache_wrap_services
@@ -459,13 +510,28 @@ class MoyskladClient:
         ):
             return self._cache_wrap_services[0]
 
-        # Не используем кеш get_products_in_folder — услуги нужны свежие.
-        self._cache_products.pop(FOLDER_WRAP_DIZ, None)
+        # Сбрасываем кеш продуктов для обеих папок (правильные ключи с суффиксом)
+        self._cache_products.pop(f"{FOLDER_WRAP_DIZ}:noexp", None)
+        self._cache_products.pop(f"{FOLDER_WRAP_ALT}:noexp", None)
+
+        items: list[dict] = []
+
+        # Уровень 1: основная папка
         items = await self.get_products_in_folder(FOLDER_WRAP_DIZ)
+        if not items:
+            logger.warning("[wrap] FOLDER_WRAP_DIZ пуста — пробую FOLDER_WRAP_ALT")
+            items = await self.get_products_in_folder(FOLDER_WRAP_ALT)
+
+        # Уровень 2: если обе папки пустые — все услуги МС
+        if not items:
+            logger.warning("[wrap] Обе папки пусты — ищу через /entity/service")
+            raw = await self._http_get(f"{BASE_URL}/entity/service?limit=200")
+            raw_rows = raw.get("rows") or []
+            items = [self._normalize_item(r, "wrap") for r in raw_rows]
 
         wrap = []
         for it in items:
-            if it["type"] != "service":
+            if it["type"] not in ("service", "product"):
                 continue
             dims = it["dimensions"]
             if not dims or dims["kind"] not in ("flat", "cube"):
@@ -484,9 +550,10 @@ class MoyskladClient:
         return wrap
 
     def clear_cache(self) -> None:
-        """Принудительный сброс всех кешей (товары, услуги, картинки)."""
+        """Принудительный сброс всех кешей (товары, услуги, остатки, картинки)."""
         self._cache_products.clear()
         self._cache_wrap_services = None
+        self._cache_stock.clear()
         self._cache_image.clear()
         self._cache_image_bytes.clear()
         logger.info("[МойСклад] Все кеши сброшены")
@@ -575,11 +642,12 @@ class MoyskladClient:
         BufferedInputFile.
 
         Стратегия:
-        1) downloadHref с Bearer-токеном + follow_redirects — получим
-           полноразмерный JPG/PNG.
-        2) miniature.href (aka downloadHref?miniature=true) с Bearer —
-           более компактная версия, если основной не пришёл.
-        3) tiny.href (публичный превью-png, ~2КБ) — последний fallback.
+        1) downloadHref с Bearer — полноразмерный JPG/PNG (~18 КБ–2 МБ).
+           Shared connection pool убирает TLS-overhead, поэтому за 40 с
+           успеваем скачать 10 картинок параллельно.
+        2) miniature.href с Bearer (~13–50 КБ, ~240–300px) — если downloadHref
+           недоступен.
+        3) tiny.href (публичный CDN, ~2 КБ, 80×80px) — последний fallback.
 
         На каждом шаге детально логируется результат через [img-fetch],
         чтобы можно было быстро диагностировать потерю картинок в галерее.
@@ -590,12 +658,6 @@ class MoyskladClient:
         if not pid:
             logger.warning("[img-fetch] skip: no id")
             return None
-        if not product.get("images_href"):
-            logger.info("[img-fetch] SKIP %s — нет images_href", name)
-            return None
-
-        # Не доверяем has_image из assortment — у variant там часто 0,
-        # хотя картинки есть. Всегда смотрим /images напрямую.
 
         cached = self._cache_image_bytes.get(pid)
         if cached and time.time() - cached[1] < CACHE_TTL:
@@ -606,21 +668,28 @@ class MoyskladClient:
             )
             return cached_bytes
 
-        meta_resp = await self._http_get(product["images_href"])
-        rows = meta_resp.get("rows") or []
+        # Если expand=images был в запросе — rows уже есть в продукте,
+        # не нужен дополнительный API-запрос.
+        rows = list(product.get("images_rows") or [])
 
-        # Fallback для variant: если у самого variant картинок нет —
-        # берём у его product-родителя.
-        if not rows and product.get("parent_product_href"):
-            parent_images_href = product["parent_product_href"] + "/images"
-            parent_resp = await self._http_get(parent_images_href)
-            parent_rows = parent_resp.get("rows") or []
-            if parent_rows:
-                logger.info(
-                    "[img-fetch] FALLBACK-PARENT %s | у variant нет картинок, беру у parent product",
-                    name,
-                )
-                rows = parent_rows
+        if not rows:
+            # Fallback: запрашиваем /images отдельно.
+            if product.get("images_href"):
+                meta_resp = await self._http_get_images(product["images_href"])
+                rows = meta_resp.get("rows") or []
+
+            # Fallback для variant: если у variant нет картинок — берём у родителя.
+            # Выполняем всегда когда rows пусты, независимо от наличия images_href.
+            if not rows and product.get("parent_product_href"):
+                parent_images_href = product["parent_product_href"] + "/images"
+                parent_resp = await self._http_get_images(parent_images_href)
+                parent_rows = parent_resp.get("rows") or []
+                if parent_rows:
+                    logger.info(
+                        "[img-fetch] FALLBACK-PARENT %s | variant без картинок, беру у parent",
+                        name,
+                    )
+                    rows = parent_rows
 
         if not rows:
             logger.warning("[img-fetch] NO ROWS %s | /images пусто", name)
@@ -635,38 +704,43 @@ class MoyskladClient:
         content: bytes | None = None
 
         async def _try(url: str, with_auth: bool, label: str) -> bytes | None:
+            """Скачивает байты по URL через общий пул. Логирует результат."""
             if not url:
                 return None
-            headers = self._headers if with_auth else {}
+            client = self._img_client_auth if with_auth else self._img_client_noauth
             async with self._image_semaphore:
                 try:
-                    async with httpx.AsyncClient(
-                        timeout=30, headers=headers, follow_redirects=True
-                    ) as client:
-                        r = await client.get(url)
-                        ct = r.headers.get("content-type", "")
-                        size = len(r.content)
-                        if r.status_code == 200 and ct.startswith("image/") and size > 0:
-                            logger.info(
-                                "[img-fetch] OK %s via %s | status=%s ctype=%s bytes=%d",
-                                name, label, r.status_code, ct, size,
-                            )
-                            return r.content
-                        logger.warning(
-                            "[img-fetch] FAIL %s via %s | status=%s ctype=%s bytes=%d body=%s",
-                            name, label, r.status_code, ct, size, r.text[:150],
+                    r = await client.get(url)
+                    ct = r.headers.get("content-type", "")
+                    size = len(r.content)
+                    # Принимаем 200 с достаточным содержимым —
+                    # МС-CDN иногда отдаёт application/octet-stream.
+                    if r.status_code == 200 and size > 100 and "text/html" not in ct:
+                        logger.info(
+                            "[img-fetch] OK %s via %s | status=%s ctype=%s bytes=%d",
+                            name, label, r.status_code, ct, size,
                         )
-                        return None
+                        return r.content
+                    logger.warning(
+                        "[img-fetch] FAIL %s via %s | status=%s ctype=%s bytes=%d body=%s",
+                        name, label, r.status_code, ct, size, r.text[:150],
+                    )
+                    return None
                 except Exception as e:  # noqa: BLE001
-                    logger.error("[img-fetch] EXC %s via %s | %s", name, label, e)
+                    logger.error(
+                        "[img-fetch] EXC %s via %s | %s: %s",
+                        name, label, type(e).__name__, e,
+                    )
                     return None
 
-        # 1) Полноразмерный JPG/PNG через downloadHref (auth).
+        # 1) Полноразмерный JPG/PNG через downloadHref.
+        #    _img_client_auth: follow_redirects=True — один запрос, CDN
+        #    принимает Bearer-заголовок и отдаёт полный файл.
         content = await _try(download_href, with_auth=True, label="downloadHref")
-        # 2) Миниатюра — тоже через API МС, тоже нужна авторизация.
+        # 2) Миниатюра (~13–50 КБ) — если downloadHref недоступен.
         if content is None:
             content = await _try(miniature_href, with_auth=True, label="miniature")
-        # 3) Tiny — публичный превью (без авторизации).
+        # 3) Tiny — публичный CDN, ~80×80px, самый последний fallback.
         if content is None:
             content = await _try(tiny_href, with_auth=False, label="tiny")
 
@@ -775,9 +849,19 @@ class MoyskladClient:
         папки через /report/stock/bystore?filter=productFolder=<href>&limit=1000.
         Возвращает {item_id: {"Таганка": int, "Плющиха": int, "total": int, "raw": {...}}}.
         item_id извлекается из meta.href каждой строки.
+        Результат кешируется на STOCK_CACHE_TTL секунд.
         """
+        cached = self._cache_stock.get(folder_id)
+        if cached and time.time() - cached[1] < STOCK_CACHE_TTL:
+            logger.info(
+                "[МойСклад] Остатки папки %s: из кеша (%d товаров)",
+                folder_id, len(cached[0]),
+            )
+            return cached[0]
+
         folder_href = f"{BASE_URL}/entity/productfolder/{folder_id}"
         collected: dict[str, dict] = {}
+        fetch_error = False
         offset = 0
         page = 1000
         while True:
@@ -789,6 +873,7 @@ class MoyskladClient:
             resp = await self._http_get(url)
             if resp.get("_error"):
                 logger.error("[МойСклад] Остатки папки %s: %s", folder_id, resp["_error"])
+                fetch_error = True
                 break
             rows = resp.get("rows") or []
             for row in rows:
@@ -822,6 +907,17 @@ class MoyskladClient:
             "[МойСклад] Остатки папки %s: %d товаров (одним запросом)",
             folder_id, len(collected),
         )
+        # Не кешируем пустой результат после сетевой ошибки — иначе следующий
+        # запрос получит из кеша "0 остатков" и все коробки окажутся недоступны.
+        if not fetch_error:
+            self._cache_stock[folder_id] = (collected, time.time())
+        elif cached:
+            # При сетевой ошибке возвращаем устаревший кеш, если он есть
+            logger.warning(
+                "[МойСклад] Остатки папки %s: сетевая ошибка, использую устаревший кеш (%d товаров)",
+                folder_id, len(cached[0]),
+            )
+            return cached[0]
         return collected
 
     async def attach_stocks(self, items: list[dict], folder_id: str | None = None) -> None:
@@ -832,10 +928,17 @@ class MoyskladClient:
         """
         if folder_id:
             bulk = await self.get_stocks_for_folder(folder_id)
+            # Если bulk пустой — API вернул ошибку; ставим STOCK_UNKNOWN,
+            # чтобы _narrow_to_min_available_size не отфильтровала все коробки.
+            stock_unavailable = len(bulk) == 0
             for it in items:
-                it["stock"] = bulk.get(it["id"]) or {
-                    "Таганка": 0, "Плющиха": 0, "total": 0, "raw": {},
-                }
+                found = bulk.get(it["id"])
+                if found is not None:
+                    it["stock"] = found
+                elif stock_unavailable:
+                    it["stock"] = {"Таганка": 0, "Плющиха": 0, "total": STOCK_UNKNOWN, "raw": {}}
+                else:
+                    it["stock"] = {"Таганка": 0, "Плющиха": 0, "total": 0, "raw": {}}
             return
 
         async def _one(it: dict) -> None:
@@ -891,7 +994,11 @@ class MoyskladClient:
         """
         from bot.utils.pricing import box_fits
 
-        raw_items = await self.get_products_in_folder(FOLDER_BOXES)
+        # Без expand_images: ответ в разы меньше → обе страницы грузятся без
+        # тайм-аута. Картинки для выбранных коробок подгружаем отдельно через
+        # fetch_image_bytes (он сам делает fallback: images_rows → /images →
+        # parent_product_href + /images).
+        raw_items = await self.get_products_in_folder(FOLDER_BOXES, expand_images=False)
 
         # Шаг А: разворачиваем продукты с variantsCount > 0 в их варианты.
         # В assortment варианты уже есть (отдельные строки type=variant).
@@ -901,6 +1008,7 @@ class MoyskladClient:
             it["id"] for it in raw_items
             if it["type"] == "product" and it["variants_count"] > 0
         }
+
         items = [
             it for it in raw_items
             if not (it["type"] == "product" and it["id"] in parents_with_variants)

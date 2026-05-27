@@ -18,6 +18,7 @@ from bot.config import settings
 from bot.keyboards.reply import get_operator_keyboard, get_start_keyboard
 from bot.states.order import OrderStates
 from bot.utils.moysklad import moysklad_client
+from bot.utils.order_persistence import notify_abandoned_now, upsert_draft_step
 
 MSK_TZ = timezone(timedelta(hours=3))
 SPECIALIST_BUTTON_TEXT = "👨‍💼 Связаться со специалистом"
@@ -38,8 +39,13 @@ async def cmd_chatid(message: Message) -> None:
 
 
 @router.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     """Команда /start — приветствие и главное меню."""
+    # Если у клиента был активный черновик — уведомляем об отвале
+    data = await state.get_data()
+    draft_id = data.get("draft_order_id")
+    if draft_id:
+        await notify_abandoned_now(bot, draft_id, "restart")
     await state.clear()
     kb = get_start_keyboard()
     # Диагностика: если кто-то сообщил что у него не видна кнопка
@@ -55,6 +61,16 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         "и подобрать подходящую коробку. Давайте начнём!",
         reply_markup=kb,
     )
+    # Сохраняем user_id/username сразу, чтобы upsert_draft_step мог
+    # их использовать (обычно их кладёт on_gift_name, но «started»-черновик
+    # создаётся раньше).
+    await state.update_data(
+        telegram_user_id=message.from_user.id,
+        telegram_username=message.from_user.username,
+    )
+    # Трекаем как "только открыл бот". Если клиент сразу нажмёт
+    # «Рассчитать упаковку», upsert обновит шаг на entering_gift_name.
+    await upsert_draft_step(state, message.from_user, "started")
 
 
 @router.message(Command("help"))
@@ -82,6 +98,11 @@ async def cmd_order(message: Message, state: FSMContext) -> None:
     """Команда /order — начать новый заказ."""
     await state.clear()
     await state.set_state(OrderStates.entering_gift_name)
+    await state.update_data(
+        telegram_user_id=message.from_user.id,
+        telegram_username=message.from_user.username,
+    )
+    await upsert_draft_step(state, message.from_user, "entering_gift_name")
     await message.answer(
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
@@ -89,7 +110,7 @@ async def cmd_order(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("cancel"))
-async def cmd_cancel(message: Message, state: FSMContext) -> None:
+async def cmd_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
     """Команда /cancel — отменить текущий заказ."""
     current_state = await state.get_state()
     if current_state is None:
@@ -98,6 +119,12 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
             reply_markup=get_start_keyboard(),
         )
         return
+
+    # Уведомляем об отвале, если клиент уже выбирал дизайны
+    data = await state.get_data()
+    draft_id = data.get("draft_order_id")
+    if draft_id:
+        await notify_abandoned_now(bot, draft_id, "cancel")
 
     await state.clear()
     await message.answer(
@@ -151,7 +178,18 @@ async def cmd_status(message: Message, state: FSMContext) -> None:
 @router.message(F.text == "📦 Рассчитать упаковку")
 async def start_order_flow(message: Message, state: FSMContext) -> None:
     """Кнопка «Рассчитать упаковку» из главного меню."""
+    user = message.from_user
+    name = user.first_name if user and user.first_name else None
+    greeting = f"Привет, {name}! 👋" if name else "Привет! 👋"
+    await message.answer(
+        f"{greeting} Отлично, давайте рассчитаем стоимость упаковки вашего подарка 🎁"
+    )
     await state.set_state(OrderStates.entering_gift_name)
+    await state.update_data(
+        telegram_user_id=message.from_user.id,
+        telegram_username=message.from_user.username,
+    )
+    await upsert_draft_step(state, message.from_user, "entering_gift_name")
     await message.answer(
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
@@ -263,13 +301,15 @@ async def _handle_specialist_request(
     if during_order:
         await message.answer(
             "👨‍💼 Передаю вас специалисту! Он свяжется с вами в ближайшее время.\n\n"
+            "Мы работаем с 10:00 до 20:00 ежедневно.\n\n"
             "Если хотите продолжить оформление заказа — нажмите /start",
             reply_markup=_specialist_resume_keyboard(),
         )
     else:
         await message.answer(
-            "👨‍💼 Отлично! Наш специалист свяжется с вами в ближайшее время.\n"
-            "Мы работаем ежедневно с 10:00 до 20:00 🕐"
+            "👨‍💼 Отлично! Наш специалист свяжется с вами в ближайшее время.\n\n"
+            "Мы работаем с 10:00 до 20:00 ежедневно.\n\n"
+            "Если хотите продолжить оформление заказа — нажмите /start"
         )
 
 
@@ -374,3 +414,91 @@ async def cmd_debug_stock(
                 logger.error("[debug_stock] Не удалось отправить %s: %s", key, e)
 
     await message.answer("✅ Дамп отправлен в чат оператора")
+
+
+@router.message(Command("debug_boxes"))
+async def cmd_debug_boxes(message: Message, bot: Bot) -> None:
+    """Диагностика картинок коробок: берёт первые 3 варианта из папки коробок
+    и показывает весь путь загрузки картинок (только для оператора)."""
+    if message.from_user.id != settings.OPERATOR_CHAT_ID and message.chat.id != settings.OPERATOR_CHAT_ID:
+        return
+
+    import httpx
+    from bot.utils.moysklad import FOLDER_BOXES, BASE_URL
+
+    await message.answer("🔍 Диагностика картинок коробок…")
+
+    try:
+        items = await moysklad_client.get_products_in_folder(FOLDER_BOXES, expand_images=True)
+    except Exception as e:
+        await message.answer(f"❌ Ошибка get_products_in_folder: {e}")
+        return
+
+    # Берём первые 3 элемента любого типа
+    samples = items[:3]
+    if not samples:
+        await message.answer("❌ Папка коробок пустая")
+        return
+
+    headers = {"Authorization": f"Bearer {settings.MOYSKLAD_TOKEN}"}
+
+    for i, it in enumerate(samples, 1):
+        lines = [
+            f"<b>--- Коробка {i} ---</b>",
+            f"type: {it.get('type')}",
+            f"name: {it.get('name', '')[:80]}",
+            f"id: {it.get('id')}",
+            f"images_href: {it.get('images_href')}",
+            f"images_rows len: {len(it.get('images_rows') or [])}",
+            f"parent_product_href: {it.get('parent_product_href')}",
+        ]
+
+        # Пробуем GET images_href
+        images_href = it.get("images_href")
+        if images_href:
+            try:
+                async with httpx.AsyncClient(timeout=15, headers=headers) as client:
+                    r = await client.get(images_href)
+                    resp_data = r.json() if r.status_code == 200 else {"_status": r.status_code, "_body": r.text[:200]}
+                rows = resp_data.get("rows") or []
+                lines.append(f"GET images_href → status={r.status_code}, rows={len(rows)}")
+                if rows:
+                    first = rows[0]
+                    lines.append(f"  tiny: {(first.get('tiny') or {}).get('href', 'нет')[:80]}")
+                    lines.append(f"  miniature: {(first.get('miniature') or {}).get('href', 'нет')[:80]}")
+                    lines.append(f"  downloadHref: {(first.get('meta') or {}).get('downloadHref', 'нет')[:80]}")
+            except Exception as e:
+                lines.append(f"GET images_href → ОШИБКА: {e}")
+        else:
+            lines.append("images_href: ОТСУТСТВУЕТ")
+
+        # Пробуем parent + /images
+        parent_href = it.get("parent_product_href")
+        if parent_href:
+            parent_images_url = parent_href + "/images"
+            try:
+                async with httpx.AsyncClient(timeout=15, headers=headers) as client:
+                    r = await client.get(parent_images_url)
+                    resp_data = r.json() if r.status_code == 200 else {"_status": r.status_code}
+                rows = resp_data.get("rows") or []
+                lines.append(f"GET parent/images → status={r.status_code}, rows={len(rows)}")
+                if rows:
+                    first = rows[0]
+                    lines.append(f"  tiny: {(first.get('tiny') or {}).get('href', 'нет')[:80]}")
+            except Exception as e:
+                lines.append(f"GET parent/images → ОШИБКА: {e}")
+
+        # Пробуем скачать байты через fetch_image_bytes
+        try:
+            img_bytes = await moysklad_client.fetch_image_bytes(it)
+            lines.append(f"fetch_image_bytes → {len(img_bytes)} байт" if img_bytes else "fetch_image_bytes → None")
+        except Exception as e:
+            lines.append(f"fetch_image_bytes → ОШИБКА: {e}")
+
+        await bot.send_message(
+            settings.OPERATOR_CHAT_ID,
+            "\n".join(lines),
+            parse_mode="HTML",
+        )
+
+    await message.answer("✅ Диагностика коробок отправлена в чат оператора")
