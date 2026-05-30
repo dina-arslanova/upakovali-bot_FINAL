@@ -50,6 +50,7 @@ TRACKED_STEPS: set[str] = {
     "choosing_paper",
     "choosing_ribbon",
     "confirming_order",
+    "awaiting_contact_info",
 }
 
 # Шаги, которые считаются «открыл бот, но никак не провзаимодействовал».
@@ -71,6 +72,7 @@ STEP_DISPLAY: dict[str, str] = {
     "choosing_paper":         "6в. Выбор дизайна бумаги",
     "choosing_ribbon":        "6г. Выбор дизайна ленты",
     "confirming_order":       "7. Подтверждение (не нажал «оформить»)",
+    "awaiting_contact_info":  "7.5. Не оставил контакт (нет @username)",
 }
 
 # Сканер запускается каждые 2 минуты и шлёт уведомление, если клиент молчит
@@ -301,6 +303,10 @@ async def _send_abandoned_notification(bot: Bot, order: Order, reason: str) -> N
             f"📊 Причина: {REASON_DISPLAY.get(reason, reason)}",
             "",
             f"👤 <b>Клиент:</b> {username} (ID: {order.telegram_user_id})",
+        ]
+        if not order.telegram_username:
+            lines.append(f"   ⚠️ Без @username")
+        lines += [
             f"📍 <b>Стадия:</b> {step_display}",
             "",
             f"🕐 <b>Последняя активность:</b> {last_active} МСК",
@@ -323,6 +329,12 @@ async def _send_abandoned_notification(bot: Bot, order: Order, reason: str) -> N
             f"📊 Причина: {REASON_DISPLAY.get(reason, reason)}",
             "",
             f"👤 <b>Клиент:</b> {username} (ID: {order.telegram_user_id})",
+        ]
+        if not order.telegram_username and order.manual_contact:
+            lines.append(f"   📞 Контакт от клиента: <b>{order.manual_contact}</b>")
+        elif not order.telegram_username:
+            lines.append(f"   ⚠️ Без @username")
+        lines += [
             f"📍 <b>Остановился на:</b> {step_display}",
             "",
             f"🎁 <b>Подарок:</b> {order.gift_name or '—'}",
@@ -351,12 +363,17 @@ async def _send_abandoned_notification(bot: Bot, order: Order, reason: str) -> N
         lines.append("")
         lines.append(f"🕐 <b>Последняя активность:</b> {last_active} МСК")
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="💬 Написать клиенту",
-            url=f"tg://user?id={order.telegram_user_id}",
-        )
-    ]])
+    # Кнопка «Написать клиенту» — только если есть @username.
+    # Без username Telegram отклоняет всё сообщение из-за невалидной кнопки.
+    if order.telegram_username:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="💬 Написать клиенту",
+                url=f"https://t.me/{order.telegram_username}",
+            )
+        ]])
+    else:
+        kb = None
 
     try:
         await bot.send_message(

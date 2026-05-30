@@ -25,7 +25,10 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +47,8 @@ from bot.keyboards.reply import (
     get_recipient_keyboard,
     get_start_keyboard,
     get_warehouse_keyboard,
+    nav_only_keyboard,
+    with_nav,
 )
 from bot.states.order import OrderStates
 from bot.utils.gallery import show_products_gallery
@@ -457,12 +462,12 @@ async def on_gift_name(
         await message.answer(
             f"📦 Техника обычно продаётся в прямоугольной коробке.\n"
             f"Ваш {gift_name} уже в коробке или без неё?",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            reply_markup=with_nav(InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="📦 В коробке", callback_data="tech_in_box"),
                     InlineKeyboardButton(text="🔓 Без коробки", callback_data="tech_no_box"),
                 ],
-            ]),
+            ])),
         )
         return
 
@@ -500,7 +505,7 @@ async def _show_packaging_recommendation(
             "это самый красивый и выгодный вариант 🎀\n\n"
             "Выберите способ упаковки:",
             parse_mode="HTML",
-            reply_markup=get_packaging_type_keyboard_regular(),
+            reply_markup=with_nav(get_packaging_type_keyboard_regular()),
         )
     else:
         await message.answer(
@@ -509,7 +514,7 @@ async def _show_packaging_recommendation(
             "менее аккуратно — мы рекомендуем коробку, но выбор за вами 😊\n\n"
             "Выберите способ упаковки:",
             parse_mode="HTML",
-            reply_markup=get_packaging_type_keyboard_irregular(),
+            reply_markup=with_nav(get_packaging_type_keyboard_irregular()),
         )
     await state.set_state(OrderStates.choosing_packaging_type)
     await upsert_draft_step(state, message.from_user, "choosing_packaging_type")
@@ -591,7 +596,7 @@ async def on_packaging_choice(
         await callback.message.answer(
             f"✅ Зафиксированы размеры: {dims[0]}×{dims[1]}×{dims[2]} см\n\n"
             "Сколько подарков упаковать?",
-            reply_markup=get_quantity_keyboard(),
+            reply_markup=with_nav(get_quantity_keyboard()),
         )
         await state.set_state(OrderStates.entering_quantity)
         await upsert_draft_step(state, callback.from_user, "entering_quantity")
@@ -603,6 +608,10 @@ async def on_packaging_choice(
             "💡 Если подарок составной — измерьте все предметы, сложенные вместе.\n\n"
             "Пример: <code>30 20 15</code>",
             parse_mode="HTML",
+        )
+        await callback.message.answer(
+            "Если ошиблись — кнопки ниже:",
+            reply_markup=nav_only_keyboard(),
         )
 
 
@@ -647,7 +656,7 @@ async def on_dimensions(
     await message.answer(
         f"✅ Размеры подарка: {length}×{width}×{height} см\n\n"
         "Сколько подарков упаковать?",
-        reply_markup=get_quantity_keyboard(),
+        reply_markup=with_nav(get_quantity_keyboard()),
     )
 
 
@@ -713,6 +722,10 @@ async def on_quantity_edit_dims(callback: CallbackQuery, state: FSMContext) -> N
         "Введите новые размеры подарка в сантиметрах — длину, ширину и высоту.\n\n"
         "Пример: <code>30 20 15</code>",
         parse_mode="HTML",
+    )
+    await callback.message.answer(
+        "Если ошиблись — кнопки ниже:",
+        reply_markup=nav_only_keyboard(),
     )
 
 
@@ -844,7 +857,7 @@ async def _handle_wrap_only(
         f"💰 <b>Стоимость:</b> {format_price(unit_price)} ₽/шт\n"
         f"<b>Ваш заказ ({quantity} шт): {format_price(total_price)} ₽</b>",
         parse_mode="HTML",
-        reply_markup=get_price_result_keyboard(),
+        reply_markup=with_nav(get_price_result_keyboard()),
     )
 
 
@@ -856,7 +869,9 @@ async def _reject_wrap(
         "К сожалению, подходящей упаковки в наличии нет. "
         "Наш специалист свяжется с вами! 📞"
     )
-    await _notify_operator_custom(bot, message.from_user, dims, quantity, "бумага+лента")
+    await _notify_operator_custom(
+        bot, message.from_user, dims, quantity, "бумага+лента", state=state,
+    )
     await state.set_state(OrderStates.free_chat)
 
 
@@ -967,6 +982,10 @@ async def _show_box_page(message: Message, state: FSMContext, bot: Bot) -> None:
         show_trust_master=False,
         prompt_text="📦 <b>Выберите дизайн коробки:</b>",
     )
+    await message.answer(
+        "Если ошиблись — вернитесь на шаг назад или начните заново:",
+        reply_markup=nav_only_keyboard(),
+    )
     await state.set_state(OrderStates.choosing_box_design)
     await upsert_draft_step(state, message.from_user, "choosing_box_design")
 
@@ -979,7 +998,9 @@ async def _reject_box(
         "К сожалению, коробок подходящего размера в достаточном количестве "
         "нет в наличии. Наш специалист свяжется с вами! 📞"
     )
-    await _notify_operator_custom(bot, message.from_user, dims, quantity, "коробка")
+    await _notify_operator_custom(
+        bot, message.from_user, dims, quantity, "коробка", state=state,
+    )
     await state.set_state(OrderStates.free_chat)
 
 
@@ -1042,7 +1063,7 @@ async def on_box_chosen(callback: CallbackQuery, state: FSMContext) -> None:
             f"Какой пункт вам удобнее?\n\n"
             f"💬 <i>Детали доставки или самовывоза менеджер уточнит при подтверждении заказа</i>",
             parse_mode="HTML",
-            reply_markup=get_warehouse_keyboard(),
+            reply_markup=with_nav(get_warehouse_keyboard()),
         )
     else:
         if t >= quantity:
@@ -1150,7 +1171,7 @@ async def _show_box_price(message: Message, state: FSMContext) -> None:
     await message.answer(
         "\n".join(lines),
         parse_mode="HTML",
-        reply_markup=get_price_result_keyboard(),
+        reply_markup=with_nav(get_price_result_keyboard()),
     )
 
 
@@ -1184,7 +1205,7 @@ async def on_price_ok(callback: CallbackQuery, state: FSMContext) -> None:
             "🎁 <b>Для кого подарок?</b>\n"
             "Это поможет мастеру подобрать подходящий дизайн упаковки",
             parse_mode="HTML",
-            reply_markup=get_recipient_keyboard(),
+            reply_markup=with_nav(get_recipient_keyboard()),
         )
 
 
@@ -1202,7 +1223,7 @@ async def on_price_change_type(callback: CallbackQuery, state: FSMContext) -> No
     )
     await callback.message.answer(
         f"Выберите способ упаковки для «{gift_name}»:",
-        reply_markup=kb,
+        reply_markup=with_nav(kb),
     )
     await state.set_state(OrderStates.choosing_packaging_type)
     await upsert_draft_step(state, callback.from_user, "choosing_packaging_type")
@@ -1218,6 +1239,10 @@ async def on_price_retry(callback: CallbackQuery, state: FSMContext) -> None:
         "Введите новые размеры подарка (длина, ширина, высота в см).\n\n"
         "Пример: <code>30 20 15</code>",
         parse_mode="HTML",
+    )
+    await callback.message.answer(
+        "Если ошиблись — кнопки ниже:",
+        reply_markup=nav_only_keyboard(),
     )
 
 
@@ -1244,7 +1269,7 @@ async def on_recipient(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.answer(
         "🎉 <b>Какой повод?</b>",
         parse_mode="HTML",
-        reply_markup=get_occasion_keyboard(),
+        reply_markup=with_nav(get_occasion_keyboard()),
     )
 
 
@@ -1364,7 +1389,11 @@ async def _show_papers(
         filtered = _filter_papers_cascade(papers, recipient, occasion)
         random.shuffle(filtered)
 
-        await state.update_data(paper_pool=filtered, paper_pool_offset=0, paper_candidates={})
+        # ВАЖНО: candidates НЕ сбрасываем. Если на клиента сработала гонка
+        # (два первых раза _show_papers стартовали параллельно), сброс
+        # затёр бы ID из предыдущей подборки и кнопки с неё стали бы
+        # «недоступны». Чистят candidates только back-хелперы.
+        await state.update_data(paper_pool=filtered, paper_pool_offset=0)
         pool = filtered
         offset = 0
     else:
@@ -1424,6 +1453,10 @@ async def _show_papers(
         prompt_text="📄 <b>Выберите бумагу:</b>",
     )
     await _remove_wait(wait_msg)
+    await message.answer(
+        "Если ошиблись — вернитесь на шаг назад или начните заново:",
+        reply_markup=nav_only_keyboard(),
+    )
     await upsert_draft_step(state, message.from_user, "choosing_paper")
 
 
@@ -1498,7 +1531,11 @@ async def _show_ribbons(
             return
 
         random.shuffle(ribbons)
-        await state.update_data(ribbon_pool=ribbons, ribbon_pool_offset=0, ribbon_candidates={})
+        # ВАЖНО: candidates НЕ сбрасываем. Если на клиента сработала гонка
+        # (два первых раза _show_ribbons стартовали параллельно), сброс
+        # затёр бы ID из предыдущей подборки и кнопки с неё стали бы
+        # «недоступны». Чистят candidates только back-хелперы.
+        await state.update_data(ribbon_pool=ribbons, ribbon_pool_offset=0)
         pool = ribbons
         offset = 0
     else:
@@ -1536,9 +1573,15 @@ async def _show_ribbons(
     data = await state.get_data()
     existing = data.get("ribbon_candidates") or {}
     new_cands = {p["id"]: _short_product_summary(p) for p in to_show}
+    merged = {**existing, **new_cands}
     await state.update_data(
         ribbon_pool_offset=new_offset,
-        ribbon_candidates={**existing, **new_cands},
+        ribbon_candidates=merged,
+    )
+    logger.info(
+        "[ribbon-gallery] first=%s offset=%d..%d / pool=%d | existing=%d new=%d merged=%d",
+        first_page, offset, new_offset, len(pool),
+        len(existing), len(new_cands), len(merged),
     )
 
     await _remove_wait(wait_msg)
@@ -1552,6 +1595,10 @@ async def _show_ribbons(
         show_trust_master=True,
         show_price=False,
         prompt_text="🎀 <b>Выберите ленту:</b>",
+    )
+    await message.answer(
+        "Если ошиблись — вернитесь на шаг назад или начните заново:",
+        reply_markup=nav_only_keyboard(),
     )
     await upsert_draft_step(state, message.from_user, "choosing_ribbon")
 
@@ -1580,6 +1627,11 @@ async def on_ribbon_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     candidates = data.get("ribbon_candidates") or {}
     chosen = candidates.get(ribbon_id)
+    logger.info(
+        "[ribbon-pick] ribbon_id=%s | в candidates=%s | размер candidates=%d | ids=%s",
+        ribbon_id, ribbon_id in candidates, len(candidates),
+        list(candidates.keys())[:5],
+    )
     if not chosen:
         await callback.message.answer("Эта лента недоступна, выберите другую.")
         return
@@ -1794,32 +1846,115 @@ async def on_confirm_yes(
     await callback.answer()
     await _hide_buttons(callback)
     data = await state.get_data()
+
+    # Если у клиента нет @username — нужно сначала запросить контакт,
+    # иначе оператор не сможет с ним связаться.
+    client_username = data.get("telegram_username") or callback.from_user.username
+    if not client_username:
+        await state.set_state(OrderStates.awaiting_contact_info)
+        await upsert_draft_step(state, callback.from_user, "awaiting_contact_info")
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="📞 Поделиться номером", request_contact=True)]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await callback.message.answer(
+            "У вас не указан @username в Telegram.\n\n"
+            "Пожалуйста, оставьте контакт, чтобы мы могли связаться с вами по заказу:\n\n"
+            "• Нажмите кнопку «📞 Поделиться номером», или\n"
+            "• Напишите ваш @username (если установите его), телефон или удобный способ связи",
+            reply_markup=kb,
+        )
+        return
+
+    await _finalize_confirmed_order(
+        callback.message, callback.from_user, state, bot, session,
+    )
+
+
+@router.message(OrderStates.awaiting_contact_info, F.contact)
+async def on_contact_shared(
+    message: Message, state: FSMContext, bot: Bot, session: AsyncSession
+) -> None:
+    """Клиент нажал «Поделиться номером» — пришёл Contact-объект."""
+    contact = message.contact
+    parts = [contact.phone_number]
+    if contact.first_name or contact.last_name:
+        name = " ".join(filter(None, [contact.first_name, contact.last_name]))
+        parts.append(f"({name})")
+    manual_contact = " ".join(parts).strip()
+
+    await state.update_data(manual_contact=manual_contact)
+    await message.answer(
+        "Спасибо! Принял ваш контакт ✅",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await _finalize_confirmed_order(message, message.from_user, state, bot, session)
+
+
+@router.message(OrderStates.awaiting_contact_info)
+async def on_contact_text(
+    message: Message, state: FSMContext, bot: Bot, session: AsyncSession
+) -> None:
+    """Клиент написал контакт текстом."""
+    text = (message.text or "").strip()
+    # Валидация: длина 3..100 и не одно слово-«мусор».
+    if len(text) < 3 or len(text) > 100:
+        await message.answer(
+            "Контакт слишком короткий или длинный. "
+            "Введите ваш @username, телефон или имя — от 3 до 100 символов."
+        )
+        return
+    junk_words = {"да", "нет", "ок", "ага", "угу", "хз", "."}
+    if text.lower() in junk_words:
+        await message.answer(
+            "Похоже на случайный ввод. Пожалуйста, оставьте реальный контакт — "
+            "@username, телефон или имя."
+        )
+        return
+
+    await state.update_data(manual_contact=text)
+    await message.answer(
+        "Спасибо! Принял ваш контакт ✅",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await _finalize_confirmed_order(message, message.from_user, state, bot, session)
+
+
+async def _finalize_confirmed_order(
+    message: Message,
+    user,
+    state: FSMContext,
+    bot: Bot,
+    session: AsyncSession,
+) -> None:
+    """
+    Финал процесса оформления: сохранить заказ в БД, отправить уведомление
+    оператору, очистить FSM-state. Вызывается из on_confirm_yes (если есть
+    @username) и из on_contact_shared/on_contact_text (если username нет).
+    """
+    data = await state.get_data()
     dims = data.get("dimensions", (0, 0, 0))
     option = data.get("packaging_option", "wrap_only")
-
     pkg_type = PackagingType.PAPER if option == "wrap_only" else PackagingType.BOX
 
     box_product = data.get("box_product") or {}
     paper_product = data.get("paper_product") or {}
     ribbon_product = data.get("ribbon_product") or {}
 
-    # Если у клиента уже есть черновик (создан upsert_draft_step) — обновляем
-    # его, чтобы не плодить дубли. Иначе (старая сессия, до фичи трекинга) —
-    # создаём новый Order.
+    # Если у клиента уже есть черновик — обновляем, иначе создаём новый.
     draft_id_str = data.get("draft_order_id")
-    order: Order
+    order: Order | None = None
     if draft_id_str:
         result = await session.execute(
             select(Order).where(Order.id == uuid.UUID(draft_id_str))
         )
         order = result.scalar_one_or_none()
-    else:
-        order = None
 
     if order is None:
         order = Order(
-            telegram_user_id=callback.from_user.id,
-            telegram_username=callback.from_user.username,
+            telegram_user_id=user.id,
+            telegram_username=user.username,
         )
         session.add(order)
 
@@ -1841,18 +1976,19 @@ async def on_confirm_yes(
     order.occasion = data.get("occasion")
     order.selected_ribbon = ribbon_product.get("uid")
     order.selected_paper = paper_product.get("uid")
+    order.manual_contact = data.get("manual_contact")
     # Подтвердил заказ — отменяем будущие уведомления об отвале.
     order.notified_abandoned = True
     await session.commit()
 
-    await callback.message.answer(
+    await message.answer(
         "Отлично! 🎉 Ваш заказ принят. Наш специалист свяжется с вами "
         "в ближайшее время для уточнения деталей оплаты и доставки/самовывоза.\n\n"
         "Мы работаем с 10:00 до 20:00 ежедневно.",
         reply_markup=get_start_keyboard(),
     )
 
-    await _notify_operator_order(bot, callback.from_user, data, order.id)
+    await _notify_operator_order(bot, user, data, order.id)
     # ВАЖНО: state.clear() только ПОСЛЕ отправки нотификации — в data может
     # лежать telegram_user_id/telegram_username от самого раннего сообщения
     # клиента (см. on_gift_name), и оно надёжнее чем callback.from_user.
@@ -1869,6 +2005,10 @@ async def on_confirm_edit(callback: CallbackQuery, state: FSMContext) -> None:
         "Введите новые размеры подарка (длина, ширина, высота в см).\n\n"
         "Пример: <code>30 20 15</code>",
         parse_mode="HTML",
+    )
+    await callback.message.answer(
+        "Если ошиблись — кнопки ниже:",
+        reply_markup=nav_only_keyboard(),
     )
 
 
@@ -1887,6 +2027,10 @@ async def on_confirm_restart(callback: CallbackQuery, state: FSMContext) -> None
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
     )
+    await callback.message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
 
 
 # ============================================================
@@ -1901,6 +2045,7 @@ async def _notify_operator_order(
     # реальный клиент, а не кто-то из callback-ов (оператор, бот).
     client_user_id = data.get("telegram_user_id") or user.id
     client_username = data.get("telegram_username") or user.username
+    manual_contact = data.get("manual_contact")
     username = f"@{client_username}" if client_username else f"ID: {client_user_id}"
 
     quantity = data.get("quantity", 1)
@@ -1927,6 +2072,10 @@ async def _notify_operator_order(
 
     # 2. Клиент
     lines.append(f"👤 <b>Клиент:</b> {username} (ID: {client_user_id})")
+    if not client_username and manual_contact:
+        lines.append(f"   📞 Контакт от клиента: <b>{manual_contact}</b>")
+    elif not client_username:
+        lines.append(f"   ⚠️ Без @username — связаться можно только через пересланное сообщение")
 
     # 3. Подарок (+ оригинальный запрос клиента)
     lines.append(f"🎁 <b>Подарок:</b> {data.get('gift_name', '—')}")
@@ -2009,25 +2158,40 @@ async def _notify_operator_order(
             settings.OPERATOR_CHAT_ID,
             "\n".join(lines),
             parse_mode="HTML",
-            reply_markup=get_operator_keyboard(client_user_id),
+            reply_markup=get_operator_keyboard(client_user_id, client_username),
         )
     except Exception as e:
         logger.error("Не удалось уведомить оператора: %s", e)
 
 
 async def _notify_operator_custom(
-    bot: Bot, user, dims: tuple, quantity: int, order_type: str
+    bot: Bot, user, dims: tuple, quantity: int, order_type: str,
+    state: FSMContext | None = None,
 ) -> None:
-    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    # Сначала пытаемся достать данные клиента из FSM state — они
+    # сохраняются в on_gift_name и гарантированно являются реальным
+    # клиентом. В user может прилететь bot (если функция вызвана из
+    # callback-цепочки, где message.from_user — это сам бот).
+    client_user_id = user.id
+    client_username = user.username
+    if state is not None:
+        try:
+            data = await state.get_data()
+            client_user_id = data.get("telegram_user_id") or user.id
+            client_username = data.get("telegram_username") or user.username
+        except Exception:
+            pass
+
+    username = f"@{client_username}" if client_username else f"ID: {client_user_id}"
     try:
         await bot.send_message(
             settings.OPERATOR_CHAT_ID,
             f"🔔 Нестандартный заказ ({order_type})\n"
-            f"👤 Клиент: {username} (ID: {user.id})\n"
+            f"👤 Клиент: {username} (ID: {client_user_id})\n"
             f"📏 Размер подарка: {dims[0]}×{dims[1]}×{dims[2]} см\n"
             f"🔢 Кол-во: {quantity} шт\n"
             f"Стандартные варианты не подошли.",
-            reply_markup=get_operator_keyboard(user.id),
+            reply_markup=get_operator_keyboard(client_user_id, client_username),
         )
     except Exception as e:
         logger.error("Не удалось уведомить оператора: %s", e)
@@ -2051,6 +2215,10 @@ async def on_start_order_from_chat(callback: CallbackQuery, state: FSMContext) -
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
     )
+    await callback.message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
 
 
 @router.callback_query(F.data == "main_menu")
@@ -2071,3 +2239,296 @@ async def on_operator_take(callback: CallbackQuery) -> None:
         + (callback.from_user.full_name or "оператор"),
         parse_mode="HTML",
     )
+
+
+# ============================================================
+# Универсальные кнопки навигации: «Начать заново» и «Назад»
+# Работают на любом шаге заказа.
+# ============================================================
+
+
+@router.callback_query(F.data == "nav_restart")
+async def on_nav_restart(
+    callback: CallbackQuery, state: FSMContext, bot: Bot
+) -> None:
+    """Сбрасывает заказ и возвращает клиента к шагу описания подарка."""
+    await callback.answer()
+    await _hide_buttons(callback)
+    # Уведомляем чат отвалившихся, если черновик был
+    data = await state.get_data()
+    draft_id = data.get("draft_order_id")
+    if draft_id:
+        from bot.utils.order_persistence import notify_abandoned_now
+        await notify_abandoned_now(bot, draft_id, "restart")
+    await state.clear()
+    await state.set_state(OrderStates.entering_gift_name)
+    await state.update_data(
+        telegram_user_id=callback.from_user.id,
+        telegram_username=callback.from_user.username,
+    )
+    await upsert_draft_step(state, callback.from_user, "entering_gift_name")
+    await callback.message.answer(
+        "🔄 Начинаем сначала.\n\nЧто будем упаковывать? Опишите подарок — "
+        'например, "айфон", "шампанское + конфеты", "блендер"'
+    )
+    await callback.message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
+
+
+@router.callback_query(F.data == "nav_back")
+async def on_nav_back(
+    callback: CallbackQuery, state: FSMContext, bot: Bot
+) -> None:
+    """
+    Возвращает клиента на предыдущий шаг. Карту переходов смотри ниже —
+    для каждого state есть свой helper, который чистит данные следующих
+    шагов и заново отображает нужный экран.
+    """
+    await callback.answer()
+    await _hide_buttons(callback)
+    current = await state.get_state()
+    msg = callback.message
+
+    if current == OrderStates.asking_tech_box.state:
+        await _back_to_gift_name(msg, state)
+    elif current == OrderStates.choosing_packaging_type.state:
+        await _back_to_gift_name(msg, state)
+    elif current == OrderStates.entering_dimensions.state:
+        await _back_to_packaging_type(msg, state)
+    elif current == OrderStates.entering_quantity.state:
+        await _back_to_dimensions(msg, state)
+    elif current == OrderStates.choosing_warehouse.state:
+        await _back_to_box_design(msg, state, bot)
+    elif current == OrderStates.showing_price.state:
+        await _back_from_price(msg, state, bot)
+    elif current == OrderStates.choosing_recipient.state:
+        await _back_to_price(msg, state, bot)
+    elif current == OrderStates.choosing_occasion.state:
+        await _back_to_recipient(msg, state)
+    elif current == OrderStates.choosing_box_design.state:
+        await _back_to_quantity(msg, state)
+    elif current == OrderStates.choosing_paper.state:
+        await _back_to_occasion(msg, state)
+    elif current == OrderStates.choosing_ribbon.state:
+        await _back_to_paper(msg, state, bot)
+    else:
+        await msg.answer(
+            "Назад из этого шага не предусмотрено. "
+            "Если хотите начать сначала — нажмите /start.",
+        )
+
+
+# --- Хелперы для возврата на конкретный шаг ---
+
+
+async def _back_to_gift_name(message: Message, state: FSMContext) -> None:
+    # Чистим всё, что было собрано после описания подарка
+    data = await state.get_data()
+    preserved = {
+        k: data[k] for k in ("telegram_user_id", "telegram_username", "draft_order_id")
+        if k in data
+    }
+    await state.set_data(preserved)
+    await state.set_state(OrderStates.entering_gift_name)
+    await upsert_draft_step(state, message.from_user, "entering_gift_name")
+    await message.answer(
+        "↩️ Возвращаемся к описанию подарка.\n\n"
+        "Что будем упаковывать? Опишите подарок — "
+        'например, "айфон", "шампанское + конфеты", "блендер"'
+    )
+    await message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
+
+
+async def _back_to_quantity(message: Message, state: FSMContext) -> None:
+    # Чистим всё что после выбора количества
+    await state.update_data(
+        box_pool=None, box_pool_offset=None, box_candidates={},
+        box_product=None, box_base_price=None, box_unit_price=None,
+        warehouse=None,
+        paper_pool=None, paper_pool_offset=None, paper_candidates={},
+        paper_product=None, paper_trust_master=None,
+        ribbon_pool=None, ribbon_pool_offset=None, ribbon_candidates={},
+        ribbon_product=None, ribbon_trust_master=None,
+        recipient_gender=None, recipient_display=None,
+        occasion=None, occasion_display=None,
+        wrap_service=None, wrap_base_price=None, wrap_unit_price=None,
+        total_price=None,
+    )
+    await state.set_state(OrderStates.entering_quantity)
+    await upsert_draft_step(state, message.from_user, "entering_quantity")
+    await message.answer(
+        "↩️ Возвращаемся к вводу количества.\n\n"
+        "Сколько подарков упаковать?",
+        reply_markup=with_nav(get_quantity_keyboard()),
+    )
+
+
+async def _back_to_packaging_type(message: Message, state: FSMContext) -> None:
+    """Возврат к выбору типа упаковки (из ввода размеров)."""
+    data = await state.get_data()
+    shape = data.get("gift_shape", "regular")
+    gift_name = data.get("gift_name", "подарок")
+    # Чистим всё что после выбора типа упаковки
+    await state.update_data(
+        dimensions=None, quantity=None,
+        box_pool=None, box_pool_offset=None, box_candidates={},
+        box_product=None, box_base_price=None, box_unit_price=None,
+        warehouse=None,
+        wrap_service=None, wrap_base_price=None, wrap_unit_price=None,
+        total_price=None,
+    )
+    kb = (
+        get_packaging_type_keyboard_regular() if shape == "regular"
+        else get_packaging_type_keyboard_irregular()
+    )
+    await state.set_state(OrderStates.choosing_packaging_type)
+    await upsert_draft_step(state, message.from_user, "choosing_packaging_type")
+    await message.answer(
+        f"↩️ Выберите способ упаковки для «{gift_name}»:",
+        reply_markup=with_nav(kb),
+    )
+
+
+async def _back_to_dimensions(message: Message, state: FSMContext) -> None:
+    """Возврат к вводу размеров (из ввода количества)."""
+    await state.update_data(
+        dimensions=None, quantity=None,
+        box_pool=None, box_pool_offset=None, box_candidates={},
+        box_product=None, box_base_price=None, box_unit_price=None,
+        warehouse=None,
+        wrap_service=None, wrap_base_price=None, wrap_unit_price=None,
+        total_price=None,
+    )
+    await state.set_state(OrderStates.entering_dimensions)
+    await upsert_draft_step(state, message.from_user, "entering_dimensions")
+    await message.answer(
+        "↩️ Введите три размера подарка в сантиметрах — длину, ширину и высоту.\n\n"
+        "Пример: <code>30 20 15</code>",
+        parse_mode="HTML",
+    )
+    await message.answer(
+        "Если ошиблись — кнопки ниже:",
+        reply_markup=nav_only_keyboard(),
+    )
+
+
+async def _back_to_box_design(message: Message, state: FSMContext, bot: Bot) -> None:
+    # Чистим выбор склада / коробки / всё что после
+    await state.update_data(
+        warehouse=None, box_product=None,
+        box_base_price=None, box_unit_price=None,
+        box_pool_offset=0,  # начнём показ галереи заново с первой страницы
+        box_candidates={},
+        paper_pool=None, paper_pool_offset=None, paper_candidates={},
+        paper_product=None, paper_trust_master=None,
+        ribbon_pool=None, ribbon_pool_offset=None, ribbon_candidates={},
+        ribbon_product=None, ribbon_trust_master=None,
+        recipient_gender=None, recipient_display=None,
+        occasion=None, occasion_display=None,
+        wrap_service=None, wrap_base_price=None, wrap_unit_price=None,
+        total_price=None,
+    )
+    await message.answer("↩️ Возвращаемся к выбору дизайна коробки...")
+    await _show_box_page(message, state, bot)
+
+
+async def _back_from_price(message: Message, state: FSMContext, bot: Bot) -> None:
+    """От showing_price: для wrap_only → entering_quantity,
+    для box_only/box_and_wrap → choosing_box_design."""
+    data = await state.get_data()
+    option = data.get("packaging_option")
+    if option == "wrap_only":
+        await _back_to_quantity(message, state)
+    else:
+        await _back_to_box_design(message, state, bot)
+
+
+async def _back_to_price(message: Message, state: FSMContext, bot: Bot) -> None:
+    """От choosing_recipient → showing_price (пересчитываем и показываем заново)."""
+    await state.update_data(
+        recipient_gender=None, recipient_display=None,
+        occasion=None, occasion_display=None,
+        paper_product=None, paper_trust_master=None,
+        ribbon_product=None, ribbon_trust_master=None,
+    )
+    data = await state.get_data()
+    option = data.get("packaging_option")
+    await message.answer("↩️ Возвращаемся к расчёту цены...")
+    if option == "wrap_only":
+        # Заново вычислим wrap и покажем цену
+        await _handle_wrap_only(message, state, bot)
+    else:
+        await _show_box_price(message, state)
+
+
+async def _back_to_recipient(message: Message, state: FSMContext) -> None:
+    await state.update_data(
+        occasion=None, occasion_display=None,
+        paper_product=None, paper_trust_master=None,
+        ribbon_product=None, ribbon_trust_master=None,
+    )
+    await state.set_state(OrderStates.choosing_recipient)
+    await upsert_draft_step(state, message.from_user, "choosing_recipient")
+    await message.answer(
+        "↩️ <b>Для кого подарок?</b>\n"
+        "Это поможет мастеру подобрать подходящий дизайн упаковки",
+        parse_mode="HTML",
+        reply_markup=with_nav(get_recipient_keyboard()),
+    )
+
+
+async def _back_to_occasion(message: Message, state: FSMContext) -> None:
+    await state.update_data(
+        paper_pool=None, paper_pool_offset=None, paper_candidates={},
+        paper_product=None, paper_trust_master=None,
+        ribbon_pool=None, ribbon_pool_offset=None, ribbon_candidates={},
+        ribbon_product=None, ribbon_trust_master=None,
+    )
+    await state.set_state(OrderStates.choosing_occasion)
+    await upsert_draft_step(state, message.from_user, "choosing_occasion")
+    await message.answer(
+        "↩️ <b>Какой повод?</b>",
+        parse_mode="HTML",
+        reply_markup=with_nav(get_occasion_keyboard()),
+    )
+
+
+async def _back_to_paper(message: Message, state: FSMContext, bot: Bot) -> None:
+    # Чистим выбор ленты и сбрасываем выбранную бумагу
+    await state.update_data(
+        paper_product=None, paper_trust_master=None,
+        paper_pool_offset=0, paper_candidates={},  # перезагрузим галерею
+        ribbon_pool=None, ribbon_pool_offset=None, ribbon_candidates={},
+        ribbon_product=None, ribbon_trust_master=None,
+    )
+    # ВАЖНО: state сначала, иначе клик по бумаге попадёт в stale-fallback
+    await state.set_state(OrderStates.choosing_paper)
+    await message.answer("↩️ Возвращаемся к выбору бумаги...")
+    await _show_papers(message, state, bot, first_page=True)
+
+
+# ============================================================
+# Fallback на устаревшие кнопки шагов
+# Срабатывает, если клиент скроллит вверх и жмёт кнопку
+# с предыдущего шага (например, после «Назад» или «Начать заново»).
+# Все state-specific хендлеры выше уже отработали — если callback
+# дошёл сюда с одним из шаговых префиксов, значит state не совпал.
+# ============================================================
+
+
+@router.callback_query(
+    F.data.regexp(r"^(paper|ribbon|box|recipient|occasion|warehouse|tech|packaging|quantity|design)_")
+)
+async def on_stale_step_button(callback: CallbackQuery, state: FSMContext) -> None:
+    """Клиент нажал кнопку с пройденного шага — показываем подсказку."""
+    await callback.answer(
+        "⚠️ Эта кнопка с предыдущего шага. "
+        "Используйте кнопки актуального шага внизу чата.",
+        show_alert=True,
+    )
+    await _hide_buttons(callback)

@@ -8,6 +8,27 @@ from aiogram.types import (
 )
 
 
+# Стандартные кнопки навигации, которые добавляются почти ко всем шагам.
+NAV_BACK_BUTTON = InlineKeyboardButton(text="↩️ Назад", callback_data="nav_back")
+NAV_RESTART_BUTTON = InlineKeyboardButton(text="🔄 Начать заново", callback_data="nav_restart")
+
+
+def with_nav(kb: InlineKeyboardMarkup, *, allow_back: bool = True) -> InlineKeyboardMarkup:
+    """
+    Возвращает клавиатуру с добавленным внизу рядом навигации.
+    allow_back=False — показывает только «Начать заново» (для первого шага).
+    """
+    nav_row = [NAV_BACK_BUTTON, NAV_RESTART_BUTTON] if allow_back else [NAV_RESTART_BUTTON]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[*kb.inline_keyboard, nav_row],
+    )
+
+
+def nav_only_keyboard(*, allow_back: bool = True) -> InlineKeyboardMarkup:
+    """Только кнопки навигации — для отдельного сообщения под галереей."""
+    return with_nav(InlineKeyboardMarkup(inline_keyboard=[]), allow_back=allow_back)
+
+
 # --- Главное меню ---
 
 def get_start_keyboard() -> ReplyKeyboardMarkup:
@@ -155,12 +176,26 @@ def get_confirmation_keyboard() -> InlineKeyboardMarkup:
 
 # --- Клавиатура оператора ---
 
-def get_operator_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    """Клавиатура для оператора на сообщении о новом заказе."""
-    return InlineKeyboardMarkup(inline_keyboard=[
+def get_operator_keyboard(
+    user_id: int, username: str | None = None
+) -> InlineKeyboardMarkup:
+    """
+    Клавиатура для оператора на сообщении о новом заказе.
+
+    Если у клиента есть @username — добавляем кнопку «Написать клиенту»
+    через https://t.me/{username}. Если username нет, кнопку не добавляем,
+    иначе Telegram Bot API отклонит всё сообщение целиком из-за невалидной
+    кнопки (tg://user?id=X не работает без публичного username клиента).
+    """
+    rows = [
         [InlineKeyboardButton(text="✅ Взял в работу", callback_data=f"op_take_{user_id}")],
-        [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user_id}")],
-    ])
+    ]
+    if username:
+        rows.append([InlineKeyboardButton(
+            text="💬 Написать клиенту",
+            url=f"https://t.me/{username}",
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # --- Клавиатура в режиме GPT ---
@@ -169,5 +204,9 @@ def get_free_chat_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура в режиме свободного диалога с GPT."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📦 Рассчитать упаковку", callback_data="start_order")],
+        [InlineKeyboardButton(
+            text="👨‍💼 Связаться со специалистом",
+            callback_data="escalate_with_question",
+        )],
         [InlineKeyboardButton(text="🔄 Главное меню", callback_data="main_menu")],
     ])

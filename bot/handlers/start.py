@@ -15,7 +15,11 @@ from aiogram.types import (
 )
 
 from bot.config import settings
-from bot.keyboards.reply import get_operator_keyboard, get_start_keyboard
+from bot.keyboards.reply import (
+    get_operator_keyboard,
+    get_start_keyboard,
+    nav_only_keyboard,
+)
 from bot.states.order import OrderStates
 from bot.utils.moysklad import moysklad_client
 from bot.utils.order_persistence import notify_abandoned_now, upsert_draft_step
@@ -107,6 +111,10 @@ async def cmd_order(message: Message, state: FSMContext) -> None:
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
     )
+    await message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
 
 
 @router.message(Command("cancel"))
@@ -194,6 +202,10 @@ async def start_order_flow(message: Message, state: FSMContext) -> None:
         "Что будем упаковывать? Опишите подарок — "
         'например, "айфон", "шампанское + конфеты", "блендер"'
     )
+    await message.answer(
+        "Если хотите начать заново:",
+        reply_markup=nav_only_keyboard(allow_back=False),
+    )
 
 
 @router.message(Command("test_notify"))
@@ -271,10 +283,49 @@ async def _notify_operator_specialist_request(
             settings.OPERATOR_CHAT_ID,
             "\n".join(lines),
             parse_mode="HTML",
-            reply_markup=get_operator_keyboard(user.id),
+            reply_markup=get_operator_keyboard(user.id, user.username),
         )
     except Exception as e:
         logger.error("Не удалось уведомить оператора о запросе специалиста: %s", e)
+
+
+async def notify_operator_with_question(
+    bot: Bot, user, recent_questions: list[str],
+) -> None:
+    """
+    Уведомление оператора о клиенте, который задал вопрос в свободном чате
+    и нажал «Связаться со специалистом». В отличие от обычного
+    /specialist — содержит контекст: последние сообщения клиента.
+    """
+    now = datetime.now(MSK_TZ).strftime("%Y-%m-%d %H:%M")
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+
+    lines = [
+        "🔔 <b>ЗАПРОС ПО ТОВАРАМ / СВОБОДНЫЙ ВОПРОС</b>",
+        "",
+        f"👤 Клиент: {username} (ID: {user.id})",
+    ]
+    if not user.username:
+        lines.append("   ⚠️ Без @username")
+    lines.append("")
+    if recent_questions:
+        lines.append("💬 <b>Последние вопросы клиента:</b>")
+        for i, q in enumerate(recent_questions, 1):
+            lines.append(f"   {i}. {q}")
+    else:
+        lines.append("💬 Клиент нажал «Связаться со специалистом» (без вопросов)")
+    lines.append("")
+    lines.append(f"🕐 {now} МСК")
+
+    try:
+        await bot.send_message(
+            settings.OPERATOR_CHAT_ID,
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=get_operator_keyboard(user.id, user.username),
+        )
+    except Exception as e:
+        logger.error("Не удалось уведомить оператора о вопросе клиента: %s", e)
 
 
 def _specialist_resume_keyboard() -> InlineKeyboardMarkup:

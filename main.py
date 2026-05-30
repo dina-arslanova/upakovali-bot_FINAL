@@ -63,8 +63,22 @@ async def main() -> None:
     dp.include_router(order_flow.router)
     dp.include_router(fallback.router)
 
-    # Удаляем вебхук (на случай если был установлен) и запускаем polling
-    await bot.delete_webhook(drop_pending_updates=True)
+    # Удаляем вебхук (на случай если был установлен).
+    # Если в момент старта сеть/Telegram недоступны — повторяем с возрастающей
+    # паузой, чтобы бот не падал из-за временного сбоя связи.
+    delay = 5
+    max_delay = 60
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            break
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Не удалось удалить webhook (%s). Повтор через %d сек.",
+                e, delay,
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
     logger.info("Бот запущен и готов к работе!")
 
     # Прогрев кеша в фоне — чтобы первый пользователь не ждал загрузки
@@ -94,7 +108,16 @@ async def main() -> None:
     from db.session import async_session
     asyncio.create_task(scan_abandoned_loop(bot, async_session))
 
-    await dp.start_polling(bot)
+    # Polling сам ретраит сетевые ошибки внутри, но иногда падает целиком.
+    # Перезапускаем — лучше чем выпасть из работы. Между попытками — пауза,
+    # чтобы не ддосить Telegram при долгом отказе сети.
+    while True:
+        try:
+            await dp.start_polling(bot)
+            break  # нормальное завершение (например, по сигналу)
+        except Exception as e:  # noqa: BLE001
+            logger.error("Polling упал с ошибкой: %s. Перезапуск через 10 сек.", e)
+            await asyncio.sleep(10)
 
 
 if __name__ == "__main__":

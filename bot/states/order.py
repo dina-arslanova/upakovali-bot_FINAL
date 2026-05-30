@@ -19,4 +19,5 @@ class OrderStates(StatesGroup):
     choosing_paper = State()            # Шаг 6.5: выбор бумаги
     choosing_ribbon = State()           # Шаг 6.5: выбор ленты
     confirming_order = State()          # Шаг 7: подтверждение
+    awaiting_contact_info = State()     # Шаг 7.5: запрос контакта, если нет @username
     free_chat = State()                 # Фолбэк — свободный диалог с GPT-4o

@@ -102,6 +102,10 @@ class Order(Base):
     selected_ribbon: Mapped[str | None] = mapped_column(String(100), nullable=True)
     selected_paper: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
+    # Контакт, который клиент оставил вручную, если у него нет @username.
+    # Может быть телефоном, ником в другом мессенджере или просто именем.
+    manual_contact: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
     # Аналитика отваливания: на каком шаге клиент в последний раз был активен,
     # когда сработало уведомление в чат отвалившихся.
     last_step: Mapped[str | None] = mapped_column(String(50), nullable=True)
